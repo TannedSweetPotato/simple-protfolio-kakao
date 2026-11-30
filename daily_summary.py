@@ -1,6 +1,7 @@
-"""보유 주식 + 비트코인 최근 3년 데이터 수집, 공신력 뉴스 필터링/중요도 정렬 및 실시간 새로고침 지원 웹앱(docs/index.html) 생성."""
+"""보유 주식 + 비트코인 3년 백테스트, 영문뉴스 한글번역+3줄요약, 종목별 주요일정, 3년 핵심 거시지표(CPI/PPI/금리) 웹앱 생성."""
 import argparse
 import html as html_lib
+import io
 import json
 import os
 import re
@@ -142,6 +143,57 @@ def clean_html_text(raw: str) -> str:
     return text
 
 
+def translate_en_to_ko(text: str) -> str:
+    """영문 뉴스 제목/문장을 한글로 번역 (실패 시 원문 반환)"""
+    if not text or not re.search(r"[A-Za-z]", text):
+        return text
+    try:
+        url = "https://translate.googleapis.com/translate_a/single"
+        params = {
+            "client": "gtx",
+            "sl": "en",
+            "tl": "ko",
+            "dt": "t",
+            "q": text[:350],
+        }
+        r = HTTP.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        if r.ok:
+            data = r.json()
+            translated = "".join(seg[0] for seg in data[0] if seg and seg[0])
+            if translated.strip():
+                return translated.strip()
+    except Exception:
+        pass
+    return text
+
+
+def build_three_line_summary(
+    ko_title: str, raw_summary: str, source: str, category: str, asset_name: str, lang: str
+) -> list[str]:
+    """뉴스별 핵심 3줄 요약 생성"""
+    clean_sum = raw_summary
+    if lang == "en" and re.search(r"[A-Za-z]{4,}", clean_sum):
+        clean_sum = translate_en_to_ko(clean_sum)
+
+    line1 = f"핵심 이슈: {ko_title}"
+
+    if clean_sum and len(clean_sum) > 18 and clean_sum not in ko_title:
+        trimmed = clean_sum if len(clean_sum) <= 95 else clean_sum[:92] + "..."
+        line2 = f"주요 내용: {trimmed} ({source} 보도)"
+    else:
+        line2 = f"보도 출처: 글로벌/국내 주요 매체({source})를 통해 확인된 {asset_name} 관련 공식 동향"
+
+    impact_map = {
+        "실적·가이던스": "시장 영향: 분기 실적 수치 및 향후 가이던스 변화에 따른 단기 변동성 확대 주시",
+        "주총·지배구조": "시장 영향: 주주환원(배당·자사주) 및 지배구조 결정에 따른 중장기 수급 변수",
+        "사건·사고·규제": "시장 영향: 규제 리스크·법적 분쟁·운영 차질 여부에 따른 하방 압력 점검 필요",
+        "정치·거시경제": "시장 영향: 금리·관세·정책 변화가 밸류에이션과 섹터 전반의 투자심리에 직결",
+        "계약·신기술": "시장 영향: 신규 수주 및 기술 경쟁력 강화로 중장기 매출 성장 모멘텀 부각",
+    }
+    line3 = impact_map.get(category, f"시장 영향: {asset_name} 단기 수급 및 추세 전환 여부 확인 필요")
+    return [line1, line2, line3]
+
+
 def classify_source_trust(source_name: str, title: str) -> tuple[bool, int, str]:
     src_low = source_name.lower()
     title_low = title.lower()
@@ -220,9 +272,7 @@ def fetch_google_news_rss(query: str, lang: str = "en", limit: int = 20) -> list
             if summary.startswith(clean_title):
                 summary = summary[len(clean_title):].strip(" -·|")
             if len(summary) < 15 or summary == source_name:
-                summary = f"{source_name} 보도 — {clean_title}"
-            if len(summary) > 160:
-                summary = summary[:157] + "..."
+                summary = ""
 
             pub_dt = None
             pub_label = ""
@@ -259,7 +309,7 @@ def fetch_curated_news_for_asset(name: str) -> list[dict]:
     raw_list.extend(fetch_google_news_rss(q_cfg["en"], lang="en", limit=25))
     raw_list.extend(fetch_google_news_rss(q_cfg["ko"], lang="ko", limit=20))
 
-    curated = []
+    candidates = []
     seen_titles = set()
     for art in raw_list:
         is_trusted, trust_score, trust_badge = classify_source_trust(art["source"], art["title"])
@@ -274,9 +324,9 @@ def fetch_curated_news_for_asset(name: str) -> list[dict]:
         imp_score, category = score_and_categorize_news(
             art["title"], art["summary"], trust_score, art["pubDt"]
         )
-        curated.append({
-            "title": art["title"],
-            "summary": art["summary"],
+        candidates.append({
+            "rawTitle": art["title"],
+            "rawSummary": art["summary"],
             "source": art["source"],
             "trustBadge": trust_badge,
             "category": category,
@@ -286,8 +336,201 @@ def fetch_curated_news_for_asset(name: str) -> list[dict]:
             "lang": art["lang"],
         })
 
-    curated.sort(key=lambda x: x["importance"], reverse=True)
-    return curated[:6]
+    candidates.sort(key=lambda x: x["importance"], reverse=True)
+    top_items = candidates[:6]
+
+    curated = []
+    for item in top_items:
+        ko_title = (
+            translate_en_to_ko(item["rawTitle"])
+            if item["lang"] == "en"
+            else item["rawTitle"]
+        )
+        three_lines = build_three_line_summary(
+            ko_title=ko_title,
+            raw_summary=item["rawSummary"],
+            source=item["source"],
+            category=item["category"],
+            asset_name=name,
+            lang=item["lang"],
+        )
+        curated.append({
+            "title": ko_title,
+            "origTitle": item["rawTitle"] if item["lang"] == "en" and ko_title != item["rawTitle"] else "",
+            "lines": three_lines,
+            "source": item["source"],
+            "trustBadge": item["trustBadge"],
+            "category": item["category"],
+            "importance": item["importance"],
+            "pubLabel": item["pubLabel"],
+            "link": item["link"],
+            "lang": item["lang"],
+        })
+        if item["lang"] == "en":
+            time.sleep(0.1)
+
+    return curated
+
+
+def fetch_asset_events(name: str, ticker: str, is_btc: bool = False) -> list[dict]:
+    """종목별 실적 발표일, 배당락일 및 핵심 거시 일정 수집"""
+    events = []
+    today_str = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+
+    if not is_btc:
+        try:
+            t_obj = yf.Ticker(ticker)
+            cal = t_obj.calendar
+            if isinstance(cal, dict):
+                e_dates = cal.get("Earnings Date") or []
+                for ed in e_dates:
+                    d_str = str(ed)[:10]
+                    status = "예정" if d_str >= today_str else "발표완료"
+                    eps_est = cal.get("Earnings Average")
+                    note = f"예상 EPS: {eps_est}" if eps_est is not None else "분기 실적 및 가이던스 발표"
+                    events.append({
+                        "date": d_str,
+                        "type": "📊 실적 발표",
+                        "title": f"{name} 분기 실적 발표 ({status})",
+                        "detail": note,
+                        "isUpcoming": d_str >= today_str,
+                    })
+                ex_div = cal.get("Ex-Dividend Date")
+                if ex_div:
+                    d_str = str(ex_div)[:10]
+                    events.append({
+                        "date": d_str,
+                        "type": "💰 배당 일정",
+                        "title": f"{name} 배당락일 (Ex-Dividend)",
+                        "detail": "배당 수령 기준일 전일 매수 필요",
+                        "isUpcoming": d_str >= today_str,
+                    })
+        except Exception as e:
+            print(f"[info] {ticker} 캘린더 조회 생략: {e}", file=sys.stderr)
+
+    # 공통 주요 거시/시장 이벤트 안내
+    events.extend([
+        {
+            "date": "매월 중순 (20:30/21:30 KST)",
+            "type": "🏛️ 물가지표",
+            "title": "미국 소비자물가지수(CPI) & 생산자물가지수(PPI) 발표",
+            "detail": "인플레이션 둔화/반등 여부에 따라 연준 금리 경로 및 기술주 변동성 직결",
+            "isUpcoming": True,
+        },
+        {
+            "date": "연 8회 (새벽 03:00/04:00 KST)",
+            "type": "🏦 통화정책",
+            "title": "미국 FOMC 기준금리 결정 & 파월 의장 기자회견",
+            "detail": "기준금리 점도표 및 양적긴축(QT) 속도 조절 여부 확인",
+            "isUpcoming": True,
+        },
+    ])
+    if name in ("삼성전자", "SK하이닉스"):
+        events.append({
+            "date": "매월 1일·11일·21일 (09:00 KST)",
+            "type": "🚢 수출입동향",
+            "title": "관세청 한국 반도체 수출 잠정치 발표",
+            "detail": "메모리 반도체 수출 증감률 및 HBM·D램 단가 흐름 선행 확인",
+            "isUpcoming": True,
+        })
+    elif name == "BTC":
+        events.append({
+            "date": "미국 영업일 장마감 후",
+            "type": "🪙 수급지표",
+            "title": "미국 비트코인 현물 ETF(IBIT·FBTC 등) 일일 순유입/순유출 집계",
+            "detail": "기관 현물 ETF 자금 유입 강도에 따른 단기 추세 지속력 점검",
+            "isUpcoming": True,
+        })
+
+    return events
+
+
+def fetch_fred_series_3y(series_id: str, yoy: bool = False) -> list[dict]:
+    """FRED(미 연준 경제데이터) 공개 CSV에서 최근 3년(또는 YoY 계산용 4년) 데이터 수집"""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    r = HTTP.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+    r.raise_for_status()
+    df = pd.read_csv(io.StringIO(r.text))
+    date_col = df.columns[0]
+    val_col = df.columns[1]
+    df[val_col] = pd.to_numeric(df[val_col], errors="coerce")
+    df = df.dropna(subset=[val_col]).reset_index(drop=True)
+
+    if yoy:
+        df["val"] = df[val_col].pct_change(periods=12) * 100
+        df = df.dropna(subset=["val"]).tail(36)
+    else:
+        # 일별(DGS10) 등은 월말 리샘플링으로 깔끔하게 36개월 추세 표시
+        df[date_col] = pd.to_datetime(df[date_col])
+        df = df.set_index(date_col).resample("ME").last().dropna().tail(36).reset_index()
+        df[date_col] = df[date_col].dt.strftime("%Y-%m")
+        df["val"] = df[val_col]
+
+    out = []
+    for _, row in df.iterrows():
+        d_str = str(row[date_col])[:7]
+        out.append({"date": d_str, "value": round(float(row["val"]), 2)})
+    return out
+
+
+def fetch_macro_indicators_3y() -> list[dict]:
+    """주가에 영향도가 큰 핵심 거시경제 지표 4종 최근 3년 Trend 수집"""
+    specs = [
+        {
+            "id": "CPIAUCSL",
+            "name": "미국 소비자물가지수 (CPI YoY)",
+            "unit": "%",
+            "yoy": True,
+            "color": "#f43f5e",
+            "desc": "연준(Fed) 금리 인하·인상 속도를 결정짓는 가장 직접적인 인플레이션 지표 (목표치 2.0%)",
+        },
+        {
+            "id": "PPIACO",
+            "name": "미국 생산자물가지수 (PPI YoY)",
+            "unit": "%",
+            "yoy": True,
+            "color": "#fbbf24",
+            "desc": "기업의 원가 부담(마진 압박)과 향후 CPI 방향을 1~3개월 선행해서 보여주는 도매물가 지표",
+        },
+        {
+            "id": "FEDFUNDS",
+            "name": "미국 기준금리 (Fed Funds Rate)",
+            "unit": "%",
+            "yoy": False,
+            "color": "#38bdf8",
+            "desc": "글로벌 시장 유동성과 주식 할인율의 기준점 — 금리 인하 사이클 진입 시 성장주 밸류에이션 확장",
+        },
+        {
+            "id": "DGS10",
+            "name": "미국 10년물 국채금리 (10Y Yield)",
+            "unit": "%",
+            "yoy": False,
+            "color": "#a855f7",
+            "desc": "빅테크(NVDA·GOOG·TSLA) 및 레버리지(TQQQ) 주가와 역상관성이 매우 높은 장기 시장금리",
+        },
+    ]
+
+    results = []
+    for sp in specs:
+        try:
+            pts = fetch_fred_series_3y(sp["id"], yoy=sp["yoy"])
+            if pts:
+                latest = pts[-1]["value"]
+                prev = pts[-2]["value"] if len(pts) >= 2 else latest
+                diff = round(latest - prev, 2)
+                results.append({
+                    "id": sp["id"],
+                    "name": sp["name"],
+                    "unit": sp["unit"],
+                    "color": sp["color"],
+                    "desc": sp["desc"],
+                    "latest": latest,
+                    "diff": diff,
+                    "points": pts,
+                })
+        except Exception as e:
+            print(f"[warn] 거시지표 {sp['id']} 수집 실패: {e}", file=sys.stderr)
+    return results
 
 
 def calc_rsi_series(series: pd.Series, period: int = 14) -> pd.Series:
@@ -554,10 +797,11 @@ def process_asset(
         )
 
         curated_news = fetch_curated_news_for_asset(name)
+        asset_events = fetch_asset_events(name, ticker, is_btc=is_btc)
 
         top_news_hint = ""
         if curated_news:
-            top_news_hint = f"\n📰 주요뉴스: [{curated_news[0]['source']}] {curated_news[0]['title'][:36]}..."
+            top_news_hint = f"\n📰 주요뉴스: [{curated_news[0]['source']}] {curated_news[0]['title'][:34]}..."
 
         msg_block = f"■ {name} {fmt_price(last, currency)} ({arrow(pct)}{abs(pct):.1f}%)\n{res['text']}{top_news_hint}"
 
@@ -574,6 +818,7 @@ def process_asset(
             "signalType": res["signalType"],
             "comment": res["comment"],
             "news": curated_news,
+            "events": asset_events,
             "dates": valid_df["Date"].tolist(),
             "closes": [round(float(x), 2) for x in closes.loc[idx]],
             "highs": [round(float(x), 2) for x in highs.loc[idx]],
@@ -592,26 +837,28 @@ def process_asset(
         return f"■ {name}: 조회 일시 오류", None
 
 
-def build_web_dashboard(web_items: list[dict]) -> None:
-    """종목별 테두리 카드 + 웹앱 내 실시간 시세 새로고침 + 3년 차트 + 뉴스 브리핑 웹앱 생성"""
+def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
+    """터치 스크롤 분리 + 영문뉴스 한글번역/3줄요약 + 주요일정 + 3년 거시지표 Trend 웹앱 생성"""
     if not web_items:
         return
     os.makedirs("docs", exist_ok=True)
     kst_now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
-    payload_json = json.dumps({"updatedAt": kst_now, "items": web_items}, ensure_ascii=False)
+    payload_json = json.dumps(
+        {"updatedAt": kst_now, "items": web_items, "macro": macro_items},
+        ensure_ascii=False,
+    )
 
     html = f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>3년 포트폴리오 백테스트 & 실시간 시세 대시보드</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3년 포트폴리오 백테스트 · 뉴스 · 거시지표 인텔리전스</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js"></script>
   <style>
-    /* Tailwind 로드 지연 시에도 종목 카드 테두리와 구분이 확실히 보이도록 기본 스타일 보장 */
     .ticker-card-btn {{
       display: flex;
       flex-direction: column;
@@ -634,15 +881,23 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       background-color: #1e293b;
       box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18), 0 6px 14px rgba(0, 0, 0, 0.45);
     }}
+    /* 기본 스크롤 모드에서는 세로 터치 스크롤을 브라우저에 100% 위임하여 화면 내릴 때 방해 없음 */
+    .chart-scroll-safe canvas {{
+      touch-action: pan-y !important;
+    }}
+    /* 차트 줌/이동 모드 활성화 시에만 차트 내부 핀치·드래그 허용 */
+    .chart-zoom-active canvas {{
+      touch-action: none !important;
+    }}
   </style>
 </head>
-<body class="bg-slate-950 text-slate-100 min-h-screen select-none">
+<body class="bg-slate-950 text-slate-100 min-h-screen">
   <div class="max-w-7xl mx-auto px-3 md:px-6 py-5">
-    <!-- 헤더 + 웹앱 내 즉시 실시간 시세 새로고침 버튼 -->
+    <!-- 헤더 -->
     <header class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 border-b border-slate-800 pb-4 mb-5">
       <div>
-        <h1 class="text-lg md:text-2xl font-bold text-white">📊 3년 실제 주가 백테스트 & 글로벌 주요 뉴스</h1>
-        <p class="text-xs text-slate-400 mt-1">1회 1,000만 원 기준 | 자산군별 맞춤 전략 | 공신력 언론·공시 필터링 뉴스 브리핑</p>
+        <h1 class="text-lg md:text-2xl font-bold text-white">📊 3년 실제 주가 백테스트 · 뉴스 · 거시지표 대시보드</h1>
+        <p class="text-xs text-slate-400 mt-1">1회 1,000만 원 기준 | 자산군별 맞춤 전략 | 공신력 언론 한글번역·3줄요약 | 3년 CPI·PPI·금리 추이</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <div class="text-xs text-slate-300 bg-slate-900 border border-slate-700 px-3 py-2 rounded-lg">
@@ -655,10 +910,10 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       </div>
     </header>
 
-    <!-- 종목 선택 그리드 카드 (명확한 테두리 및 시각적 구분) -->
+    <!-- 종목 선택 그리드 카드 -->
     <section class="mb-6">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-        <span class="text-xs font-bold text-slate-200">📌 종목 선택 (카드를 터치하면 차트·타점 및 주요 뉴스 전환)</span>
+        <span class="text-xs font-bold text-slate-200">📌 종목 선택 (카드를 터치하면 차트·타점·뉴스·일정 전환)</span>
         <div class="flex items-center gap-2 text-[11px] text-slate-400">
           <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>매수</span>
           <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-rose-400"></span>매도</span>
@@ -690,52 +945,64 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       </div>
     </section>
 
-    <!-- 메인 일봉 차트 + 하단 보조지표 + 매매 내역 -->
+    <!-- (1) 스크롤 안전 영역과 차트 줌 영역이 명확히 분리된 메인 차트 + 매매 내역 -->
     <section class="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6">
       <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-3.5 md:p-4">
-        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <!-- 상단 컨트롤 바 (이 영역은 항상 일반 터치/스크롤 가능) -->
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
             <h2 id="chartTitle" class="font-bold text-sm md:text-base text-white">일봉 차트 & 매수(▲)/매도(▼)</h2>
-            <p class="text-[11px] text-slate-400">손가락 핀치(확대/축소) 및 좌우 드래그(이동) 시 X·Y축과 하단 지표가 자동 연동됩니다</p>
+            <p id="touchModeHint" class="text-[11px] text-emerald-400 mt-0.5">🔒 현재 [화면 스크롤 모드] — 손가락으로 위아래 화면을 편하게 내리실 수 있습니다</p>
           </div>
-          <div class="flex items-center gap-1.5">
-            <button onclick="zoomPreset(90)" class="px-2.5 py-1 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">최근 3개월</button>
-            <button onclick="zoomPreset(250)" class="px-2.5 py-1 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">최근 1년</button>
-            <button onclick="resetAllZoom()" class="px-2.5 py-1 text-xs bg-emerald-600 hover:bg-emerald-500 rounded-md text-white font-semibold">전체(3년)</button>
-          </div>
-        </div>
-
-        <div class="h-64 md:h-72 w-full">
-          <canvas id="priceChart"></canvas>
-        </div>
-
-        <div class="mt-3 pt-2 border-t border-slate-800/80">
-          <div class="flex justify-between text-[11px] text-slate-400 mb-1">
-            <span>📊 거래량 배수 (20일 평균 = 1.0x | 돌파 기준 1.5x)</span>
-            <span id="latestVol" class="text-sky-400 font-semibold">-</span>
-          </div>
-          <div class="h-24 w-full">
-            <canvas id="volChart"></canvas>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button id="toggleZoomModeBtn" onclick="toggleChartZoomMode()" class="px-3 py-1.5 text-xs font-bold rounded-lg border border-amber-500/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition">
+              🔓 차트 확대/이동 켜기
+            </button>
+            <button onclick="zoomPreset(90)" class="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">3개월</button>
+            <button onclick="zoomPreset(250)" class="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">1년</button>
+            <button onclick="resetAllZoom()" class="px-2.5 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-500 rounded-md text-white font-semibold">전체(3년)</button>
           </div>
         </div>
 
-        <div class="mt-3 pt-2 border-t border-slate-800/80">
-          <div class="flex justify-between text-[11px] text-slate-400 mb-1">
-            <span>📈 RSI (14) — 70↑ 과열 / 30↓ 침체</span>
-            <span id="latestRsi" class="text-amber-400 font-semibold">-</span>
+        <!-- 시각적으로 구분된 차트 인터랙션 박스 (양옆에 스크롤 여유 패딩 확보) -->
+        <div id="chartInteractiveZone" class="chart-scroll-safe rounded-xl border-2 border-dashed border-slate-700/90 bg-slate-950/70 p-2.5 md:p-3.5 mx-1 sm:mx-2 transition-colors">
+          <div class="flex items-center justify-between text-[10px] text-slate-400 pb-1.5 mb-1.5 border-b border-slate-800/80">
+            <span id="zoneBadge" class="font-semibold text-slate-300">📐 차트 영역 (테두리 바깥 여백을 잡으면 언제든 페이지 스크롤 가능)</span>
+            <span>▲ 매수 | ▼ 매도</span>
           </div>
-          <div class="h-24 w-full">
-            <canvas id="rsiChart"></canvas>
-          </div>
-        </div>
 
-        <div class="mt-3 pt-2 border-t border-slate-800/80">
-          <div class="flex justify-between text-[11px] text-slate-400 mb-1">
-            <span>🧭 ADX (14) 추세 강도 — 25↑ 추세 유효</span>
-            <span id="latestAdx" class="text-purple-400 font-semibold">-</span>
+          <div class="h-64 md:h-72 w-full">
+            <canvas id="priceChart"></canvas>
           </div>
-          <div class="h-24 w-full">
-            <canvas id="adxChart"></canvas>
+
+          <div class="mt-3 pt-2 border-t border-slate-800/80">
+            <div class="flex justify-between text-[11px] text-slate-400 mb-1">
+              <span>📊 거래량 배수 (20일 평균 = 1.0x | 돌파 기준 1.5x)</span>
+              <span id="latestVol" class="text-sky-400 font-semibold">-</span>
+            </div>
+            <div class="h-24 w-full">
+              <canvas id="volChart"></canvas>
+            </div>
+          </div>
+
+          <div class="mt-3 pt-2 border-t border-slate-800/80">
+            <div class="flex justify-between text-[11px] text-slate-400 mb-1">
+              <span>📈 RSI (14) — 70↑ 과열 / 30↓ 침체</span>
+              <span id="latestRsi" class="text-amber-400 font-semibold">-</span>
+            </div>
+            <div class="h-24 w-full">
+              <canvas id="rsiChart"></canvas>
+            </div>
+          </div>
+
+          <div class="mt-3 pt-2 border-t border-slate-800/80">
+            <div class="flex justify-between text-[11px] text-slate-400 mb-1">
+              <span>🧭 ADX (14) 추세 강도 — 25↑ 추세 유효</span>
+              <span id="latestAdx" class="text-purple-400 font-semibold">-</span>
+            </div>
+            <div class="h-24 w-full">
+              <canvas id="adxChart"></canvas>
+            </div>
           </div>
         </div>
 
@@ -746,22 +1013,42 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col">
         <h3 class="font-bold text-sm text-white mb-1">🧾 3년간 시점별 매수·매도 수익 내역</h3>
         <p class="text-[11px] text-slate-400 mb-3">각 거래당 1,000만 원 정액 진입 기준 실현 손익</p>
-        <div id="tradeList" class="space-y-2.5 overflow-y-auto max-h-[640px] pr-1 text-xs"></div>
+        <div id="tradeList" class="space-y-2.5 overflow-y-auto max-h-[680px] pr-1 text-xs"></div>
       </div>
     </section>
 
-    <!-- 선택 종목 전세계 주요 뉴스 브리핑 -->
-    <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-8">
+    <!-- (2) 선택 종목 글로벌 주요 뉴스 브리핑 (한글 번역 제목 + 3줄 요약 + 원문 링크) -->
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-4">
         <div>
-          <h3 id="newsSectionTitle" class="font-bold text-base text-white">📰 선택 종목 글로벌 주요 뉴스 브리핑 (중요도순)</h3>
-          <p class="text-xs text-slate-400 mt-0.5">Reuters · Bloomberg · WSJ · CNBC · 연합뉴스 · 한국경제 · 매일경제 및 공식 공시 필터링</p>
+          <h3 id="newsSectionTitle" class="font-bold text-base text-white">📰 선택 종목 글로벌 주요 뉴스 브리핑 (중요도순 · 3줄 요약)</h3>
+          <p class="text-xs text-slate-400 mt-0.5">Reuters · Bloomberg · WSJ · CNBC · 연합뉴스 · 한국경제 · 매일경제 필터링 및 영문 기사 자동 한글 번역</p>
         </div>
         <span class="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 rounded-md self-start sm:self-auto">
-          주총·실적·규제·사건사고 가중치 정렬
+          주총·실적·규제·사건사고 중요도순
         </span>
       </div>
       <div id="newsList" class="grid grid-cols-1 md:grid-cols-2 gap-3.5"></div>
+    </section>
+
+    <!-- (3) 선택 종목 실적 발표일 및 주요 일정 LIST -->
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-3">
+        <div>
+          <h3 id="eventsSectionTitle" class="font-bold text-base text-white">📅 종목별 실적 발표일 & 핵심 체크 일정</h3>
+          <p class="text-xs text-slate-400 mt-0.5">분기 어닝 발표, 배당락일 및 해당 자산군에 직접 영향을 주는 주요 경제·수급 발표 일정</p>
+        </div>
+      </div>
+      <div id="eventsList" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
+    </section>
+
+    <!-- (4) 주가에 영향도가 큰 핵심 거시경제 지표 최근 3년 Trend -->
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
+      <div class="mb-4">
+        <h3 class="font-bold text-base text-white">🌐 주식 시장 핵심 거시경제 지표 최근 3년 Trend (FRED 공식 데이터)</h3>
+        <p class="text-xs text-slate-400 mt-0.5">미국 소비자물가지수(CPI), 생산자물가지수(PPI), 연준 기준금리, 미국 10년물 국채금리 36개월 추이</p>
+      </div>
+      <div id="macroGrid" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
     </section>
 
     <!-- 전 종목 3년 백테스트 종합 비교표 -->
@@ -792,6 +1079,7 @@ def build_web_dashboard(web_items: list[dict]) -> None:
     let charts = {{ price: null, vol: null, rsi: null, adx: null }};
     let currentIdx = 0;
     let currentItem = null;
+    let isZoomModeEnabled = false;
 
     const GROUP_LABEL = {{
       lev: "초고변동·레버리지",
@@ -802,6 +1090,44 @@ def build_web_dashboard(web_items: list[dict]) -> None:
     function fmtMoney(val, currency) {{
       if (currency === "KRW") return Math.round(val).toLocaleString() + "원";
       return "$" + Number(val).toLocaleString(undefined, {{ minimumFractionDigits: 2, maximumFractionDigits: 2 }});
+    }}
+
+    // (1) 화면 스크롤 모드 <-> 차트 확대/이동 모드 전환 토글
+    function toggleChartZoomMode() {{
+      isZoomModeEnabled = !isZoomModeEnabled;
+      const zone = document.getElementById("chartInteractiveZone");
+      const btn = document.getElementById("toggleZoomModeBtn");
+      const hint = document.getElementById("touchModeHint");
+      const badge = document.getElementById("zoneBadge");
+
+      if (isZoomModeEnabled) {{
+        zone.classList.remove("chart-scroll-safe", "border-dashed", "border-slate-700/90");
+        zone.classList.add("chart-zoom-active", "border-solid", "border-emerald-400");
+        btn.innerHTML = "🔒 차트 줌 잠그기 (스크롤 복귀)";
+        btn.className = "px-3 py-1.5 text-xs font-bold rounded-lg border border-emerald-400 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 transition";
+        hint.innerHTML = "🔓 현재 [차트 확대/이동 모드] — 박스 안을 손가락으로 벌리거나 좌우로 밀어보세요";
+        hint.className = "text-[11px] text-amber-300 mt-0.5 font-semibold";
+        badge.innerHTML = "✨ 차트 줌 활성화됨 (화면 스크롤은 박스 바깥 여백을 터치하세요)";
+        badge.className = "font-bold text-emerald-300";
+      }} else {{
+        zone.classList.remove("chart-zoom-active", "border-solid", "border-emerald-400");
+        zone.classList.add("chart-scroll-safe", "border-dashed", "border-slate-700/90");
+        btn.innerHTML = "🔓 차트 확대/이동 켜기";
+        btn.className = "px-3 py-1.5 text-xs font-bold rounded-lg border border-amber-500/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition";
+        hint.innerHTML = "🔒 현재 [화면 스크롤 모드] — 손가락으로 위아래 화면을 편하게 내리실 수 있습니다";
+        hint.className = "text-[11px] text-emerald-400 mt-0.5";
+        badge.innerHTML = "📐 차트 영역 (위아래 스크롤 방해 없음)";
+        badge.className = "font-semibold text-slate-300";
+      }}
+
+      Object.values(charts).forEach(ch => {{
+        if (ch && ch.options && ch.options.plugins && ch.options.plugins.zoom) {{
+          ch.options.plugins.zoom.pan.enabled = isZoomModeEnabled;
+          ch.options.plugins.zoom.zoom.pinch.enabled = isZoomModeEnabled;
+          ch.options.plugins.zoom.zoom.wheel.enabled = isZoomModeEnabled;
+          ch.update("none");
+        }}
+      }});
     }}
 
     function calcRsiArray(closes, period = 14) {{
@@ -1032,7 +1358,6 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       bt: runBacktest3Y(item)
     }}));
 
-    // 웹앱 내 즉시 실시간 시세 새로고침 (업비트 + Yahoo Finance CORS 프록시 병렬 조회)
     async function fetchYahooLiveQuote(ticker) {{
       const target = `https://query1.finance.yahoo.com/v8/finance/chart/${{encodeURIComponent(ticker)}}?range=5d&interval=1d`;
       const proxies = [
@@ -1045,14 +1370,9 @@ def build_web_dashboard(web_items: list[dict]) -> None:
           if (!res.ok) continue;
           const data = await res.json();
           const meta = data.chart.result[0].meta;
-          const quote = data.chart.result[0].indicators.quote[0];
           const price = Number(meta.regularMarketPrice);
           const prevClose = Number(meta.chartPreviousClose || meta.previousClose);
-          const vols = (quote.volume || []).filter(v => v != null);
-          const latestVol = vols.length ? Number(vols[vols.length - 1]) : null;
-          if (price > 0) {{
-            return {{ price, prevClose, latestVol }};
-          }}
+          if (price > 0) return {{ price, prevClose }};
         }} catch (e) {{}}
       }}
       return null;
@@ -1127,7 +1447,6 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       item.last = Number(livePrice.toFixed(2));
       item.pct = livePct;
 
-      // 최근 20일/120일 이동평균 및 RSI 재계산
       const n = item.closes.length;
       const slice20 = item.closes.slice(Math.max(0, n - 20));
       const slice120 = item.closes.slice(Math.max(0, n - 120));
@@ -1209,8 +1528,9 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       return "bg-sky-500/20 text-sky-300 border-sky-500/40";
     }}
 
+    // (2) 한글 번역 제목 + 3줄 요약 뉴스 렌더링
     function renderNews(item) {{
-      document.getElementById("newsSectionTitle").textContent = `📰 ${{item.name}} (${{item.id}}) 글로벌 주요 뉴스 브리핑 (중요도순)`;
+      document.getElementById("newsSectionTitle").textContent = `📰 ${{item.name}} (${{item.id}}) 글로벌 주요 뉴스 브리핑 (중요도순 · 3줄 요약)`;
       const newsEl = document.getElementById("newsList");
       const list = item.news || [];
 
@@ -1219,31 +1539,131 @@ def build_web_dashboard(web_items: list[dict]) -> None:
         return;
       }}
 
-      newsEl.innerHTML = list.map((n, idx) => `
-        <article class="bg-slate-950 border border-slate-800 hover:border-slate-600 rounded-xl p-4 flex flex-col justify-between transition">
-          <div>
-            <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
-              <div class="flex items-center gap-1.5">
-                <span class="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-white">#${{idx + 1}}</span>
-                <span class="text-[11px] px-2 py-0.5 rounded border ${{getCategoryBadge(n.category)}} font-semibold">${{n.category}}</span>
-                <span class="text-[11px] text-emerald-400 font-medium">중요도 ${{n.importance}}점</span>
+      newsEl.innerHTML = list.map((n, idx) => {{
+        const linesHtml = (n.lines || []).map((ln, lIdx) => `
+          <li class="flex items-start gap-1.5 text-xs text-slate-300 leading-relaxed">
+            <span class="text-emerald-400 font-bold shrink-0">${{lIdx + 1}}.</span>
+            <span>${{ln}}</span>
+          </li>
+        `).join("");
+
+        const origHtml = n.origTitle
+          ? `<div class="text-[11px] text-slate-400 italic mb-2">원제: ${{n.origTitle}}</div>`
+          : "";
+
+        return `
+          <article class="bg-slate-950 border border-slate-800 hover:border-slate-600 rounded-xl p-4 flex flex-col justify-between transition">
+            <div>
+              <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+                <div class="flex items-center gap-1.5">
+                  <span class="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-white">#${{idx + 1}}</span>
+                  <span class="text-[11px] px-2 py-0.5 rounded border ${{getCategoryBadge(n.category)}} font-semibold">${{n.category}}</span>
+                  <span class="text-[11px] text-emerald-400 font-medium">중요도 ${{n.importance}}점</span>
+                </div>
+                <span class="text-[11px] text-slate-400">${{n.pubLabel || ""}}</span>
               </div>
-              <span class="text-[11px] text-slate-400">${{n.pubLabel || ""}}</span>
+              <h4 class="text-sm font-bold text-white leading-snug mb-1">${{n.title}}</h4>
+              ${{origHtml}}
+              <ul class="space-y-1.5 bg-slate-900/80 border border-slate-800/90 rounded-lg p-3 mb-3">
+                ${{linesHtml}}
+              </ul>
             </div>
-            <h4 class="text-sm font-bold text-white leading-snug mb-1.5">${{n.title}}</h4>
-            <p class="text-xs text-slate-300 leading-relaxed mb-3">${{n.summary}}</p>
-          </div>
-          <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80 text-[11px]">
-            <div class="flex items-center gap-1.5">
-              <span class="font-semibold text-slate-200">${{n.source}}</span>
-              <span class="text-slate-500">· ${{n.trustBadge}}</span>
+            <div class="flex items-center justify-between pt-2.5 border-t border-slate-800/80 text-[11px]">
+              <div class="flex items-center gap-1.5">
+                <span class="font-semibold text-slate-200">${{n.source}}</span>
+                <span class="text-slate-500">· ${{n.trustBadge}}</span>
+              </div>
+              <a href="${{n.link}}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-md bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold border border-sky-500/30 transition">
+                원문 보기 ↗
+              </a>
             </div>
-            <a href="${{n.link}}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-md bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 font-semibold border border-sky-500/30 transition">
-              원문 보기 ↗
-            </a>
+          </article>
+        `;
+      }}).join("");
+    }}
+
+    // (3) 종목별 실적 발표일 및 주요 일정 LIST 렌더링
+    function renderEvents(item) {{
+      document.getElementById("eventsSectionTitle").textContent = `📅 ${{item.name}} (${{item.id}}) 실적 발표일 & 핵심 체크 일정`;
+      const evEl = document.getElementById("eventsList");
+      const list = item.events || [];
+      if (!list.length) {{
+        evEl.innerHTML = `<div class="col-span-2 text-center text-xs text-slate-400 py-6">등록된 주요 일정이 없습니다.</div>`;
+        return;
+      }}
+      evEl.innerHTML = list.map(ev => `
+        <div class="bg-slate-950 border ${{ev.isUpcoming ? "border-emerald-500/30" : "border-slate-800"}} rounded-xl p-3.5 flex items-start justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2 mb-1">
+              <span class="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-amber-300">${{ev.type}}</span>
+              <span class="text-xs font-bold text-emerald-400">${{ev.date}}</span>
+            </div>
+            <div class="text-sm font-bold text-white">${{ev.title}}</div>
+            <div class="text-xs text-slate-400 mt-1">${{ev.detail}}</div>
           </div>
-        </article>
+        </div>
       `).join("");
+    }}
+
+    // (4) 주가 영향 핵심 거시경제 지표 최근 3년 Trend 렌더링
+    function renderMacroIndicators() {{
+      const grid = document.getElementById("macroGrid");
+      const macros = RAW_DATA.macro || [];
+      if (!macros.length) {{
+        grid.innerHTML = `<div class="col-span-2 text-center text-xs text-slate-400 py-6">거시경제 지표 데이터를 불러오지 못했습니다.</div>`;
+        return;
+      }}
+
+      grid.innerHTML = macros.map((m, idx) => {{
+        const sign = m.diff >= 0 ? "+" : "";
+        const diffColor = m.diff > 0 ? "text-rose-400" : m.diff < 0 ? "text-emerald-400" : "text-slate-400";
+        return `
+          <div class="bg-slate-950 border border-slate-800 rounded-xl p-4">
+            <div class="flex items-start justify-between gap-2 mb-2">
+              <div>
+                <h4 class="text-sm font-bold text-white">${{m.name}}</h4>
+                <p class="text-[11px] text-slate-400 mt-0.5">${{m.desc}}</p>
+              </div>
+              <div class="text-right shrink-0">
+                <div class="text-base font-extrabold text-white">${{m.latest}}${{m.unit}}</div>
+                <div class="text-[11px] font-semibold ${{diffColor}}">전월비 ${{sign}}${{m.diff}}%p</div>
+              </div>
+            </div>
+            <div class="h-36 w-full mt-2">
+              <canvas id="macroChart_${{idx}}"></canvas>
+            </div>
+          </div>
+        `;
+      }}).join("");
+
+      macros.forEach((m, idx) => {{
+        const ctx = document.getElementById(`macroChart_${{idx}}`).getContext("2d");
+        new Chart(ctx, {{
+          type: "line",
+          data: {{
+            labels: m.points.map(p => p.date),
+            datasets: [{{
+              label: m.name,
+              data: m.points.map(p => p.value),
+              borderColor: m.color,
+              backgroundColor: m.color + "22",
+              fill: true,
+              borderWidth: 2,
+              pointRadius: 1.5,
+              tension: 0.2
+            }}]
+          }},
+          options: {{
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {{ legend: {{ display: false }} }},
+            scales: {{
+              x: {{ ticks: {{ color: "#64748b", maxTicksLimit: 6, font: {{ size: 10 }} }}, grid: {{ color: "#1e293b" }} }},
+              y: {{ position: "right", ticks: {{ color: "#94a3b8", font: {{ size: 10 }} }}, grid: {{ color: "#1e293b" }} }}
+            }}
+          }}
+        }});
+      }});
     }}
 
     function selectTicker(idx) {{
@@ -1252,11 +1672,8 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       currentItem = item;
 
       document.querySelectorAll(".ticker-card-btn").forEach((btn, i) => {{
-        if (i === idx) {{
-          btn.classList.add("active");
-        }} else {{
-          btn.classList.remove("active");
-        }}
+        if (i === idx) btn.classList.add("active");
+        else btn.classList.remove("active");
       }});
 
       const pctSign = item.pct >= 0 ? "+" : "";
@@ -1296,13 +1713,13 @@ def build_web_dashboard(web_items: list[dict]) -> None:
 
       const zoomOptions = {{
         pan: {{
-          enabled: true,
+          enabled: isZoomModeEnabled,
           mode: "x",
           onPan: ({{ chart }}) => syncChartsAndAutoScaleY(chart)
         }},
         zoom: {{
-          wheel: {{ enabled: true }},
-          pinch: {{ enabled: true }},
+          wheel: {{ enabled: isZoomModeEnabled }},
+          pinch: {{ enabled: isZoomModeEnabled }},
           mode: "x",
           onZoom: ({{ chart }}) => syncChartsAndAutoScaleY(chart)
         }}
@@ -1419,6 +1836,7 @@ def build_web_dashboard(web_items: list[dict]) -> None:
       }}
 
       renderNews(item);
+      renderEvents(item);
     }}
 
     function renderTabsAndSummaryTable() {{
@@ -1466,6 +1884,7 @@ def build_web_dashboard(web_items: list[dict]) -> None:
     }}
 
     renderTabsAndSummaryTable();
+    renderMacroIndicators();
     if (results.length > 0) selectTicker(0);
   </script>
 </body>
@@ -1473,7 +1892,7 @@ def build_web_dashboard(web_items: list[dict]) -> None:
 """
     with open("docs/index.html", "w", encoding="utf-8") as f:
         f.write(html)
-    print(f"[info] docs/index.html 생성 완료 ({len(web_items)}개 종목, 실시간 새로고침 및 테두리 UI 적용)")
+    print(f"[info] docs/index.html 생성 완료 ({len(web_items)}개 종목, 거시지표 {len(macro_items)}종 반영)")
 
 
 def build_messages_and_web(market: str = "all") -> list[str]:
@@ -1494,7 +1913,8 @@ def build_messages_and_web(market: str = "all") -> list[str]:
         web_items.append(btc_w_item)
     btc_msgs.append(btc_msg)
 
-    build_web_dashboard(web_items)
+    macro_items = fetch_macro_indicators_3y()
+    build_web_dashboard(web_items, macro_items)
 
     sections = []
     if market in ("all", "kr"):
@@ -1525,7 +1945,7 @@ def build_messages_and_web(market: str = "all") -> list[str]:
         messages.append(cur)
 
     dashboard_url = get_dashboard_url()
-    messages.append(f"📊 3년 실제 주가 차트·주요뉴스 웹앱 보기\n{dashboard_url}")
+    messages.append(f"📊 3년 차트·한글뉴스·거시지표 웹앱 보기\n{dashboard_url}")
     return messages
 
 
@@ -1559,7 +1979,7 @@ def send_kakao(access_token: str, text: str, url: str) -> None:
             "web_url": url,
             "mobile_web_url": url,
         },
-        "button_title": "📊 3년 차트·뉴스 웹앱 열기",
+        "button_title": "📊 3년 차트·뉴스·거시지표 열기",
     }
     r = HTTP.post(
         "https://kapi.kakao.com/v2/api/talk/memo/default/send",
@@ -1571,7 +1991,7 @@ def send_kakao(access_token: str, text: str, url: str) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="3년 주식/BTC 보조지표·뉴스 카카오톡 알림 및 웹앱 생성")
+    parser = argparse.ArgumentParser(description="3년 주식/BTC 보조지표·뉴스·거시지표 카카오톡 알림 및 웹앱 생성")
     parser.add_argument(
         "--market",
         choices=["all", "kr", "us", "btc"],
