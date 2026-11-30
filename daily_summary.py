@@ -101,6 +101,8 @@ def refresh_access_token() -> str:
     if os.environ.get("KAKAO_CLIENT_SECRET"):
         data["client_secret"] = os.environ["KAKAO_CLIENT_SECRET"]
     r = requests.post("https://kauth.kakao.com/oauth/token", data=data, timeout=10)
+    if not r.ok:
+        print("[토큰 갱신 실패]", r.status_code, r.text, file=sys.stderr)
     r.raise_for_status()
     body = r.json()
     if "refresh_token" in body:
