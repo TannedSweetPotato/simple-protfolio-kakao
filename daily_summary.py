@@ -101,7 +101,7 @@ KAKAO_TEXT_LIMIT = 195
 def get_http_session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
-        total=2,
+        total=3,
         backoff_factor=1.0,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET", "POST"],
@@ -482,44 +482,51 @@ def get_global_market_common_events() -> list[dict]:
 
 
 def fetch_fred_series_3y(series_code: str, yoy: bool = False) -> list[dict]:
-    """DBnomics + FRED CSV 이중 백업으로 최근 3년(36개월) 거시지표 안정적 수집"""
+    """FRED CSV + DBnomics 이중 백업으로 최근 3년(36개월) 거시지표 안정적 수집"""
     rows = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/csv,application/json,*/*",
+    }
 
-    # 1순위: DBnomics 고속 API (구조 유연 파싱)
     try:
-        url = f"https://api.db.nomics.world/v22/series/FRED/{series_code}?observations=1"
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=7)
-        if r.ok:
-            data = r.json()
-            docs = data.get("series", {}).get("docs", [])
-            if docs:
-                periods = docs[0].get("period", [])
-                values = docs[0].get("value", [])
-                for p, v in zip(periods, values):
-                    if v is not None and str(v) not in ("NA", "nan", "None"):
-                        try:
-                            rows.append({"date": str(p)[:7], "raw": float(v)})
-                        except ValueError:
-                            continue
-    except Exception:
-        pass
-
-    # 2순위 백업: FRED 공식 CSV (단일 짧은 타임아웃 6초, 재시도 없음)
-    if len(rows) < 24:
-        try:
-            csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_code}"
-            r2 = requests.get(csv_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
-            if r2.ok and "DATE" in r2.text[:30].upper():
-                df_csv = pd.read_csv(io.StringIO(r2.text))
-                df_csv.columns = ["DATE", "VAL"]
-                df_csv["VAL"] = pd.to_numeric(df_csv["VAL"], errors="coerce")
-                df_csv = df_csv.dropna()
+        start_date = (datetime.now(timezone.utc) - timedelta(days=365 * 5)).strftime("%Y-%m-%d")
+        csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_code}&cosd={start_date}"
+        r_csv = HTTP.get(csv_url, headers=headers, timeout=12)
+        if r_csv.ok and len(r_csv.text) > 20:
+            df_csv = pd.read_csv(io.StringIO(r_csv.text))
+            if len(df_csv.columns) >= 2:
+                date_col, val_col = df_csv.columns[0], df_csv.columns[1]
+                df_csv[val_col] = pd.to_numeric(df_csv[val_col], errors="coerce")
+                df_csv = df_csv.dropna(subset=[val_col])
                 rows = [
-                    {"date": str(row["DATE"])[:7], "raw": float(row["VAL"])}
+                    {"date": str(row[date_col])[:7], "raw": float(row[val_col])}
                     for _, row in df_csv.iterrows()
                 ]
-        except Exception:
-            pass
+    except Exception as e:
+        print(f"[info] FRED CSV fallback ({series_code}): {e}", file=sys.stderr)
+
+    if len(rows) < 24:
+        try:
+            url = f"https://api.db.nomics.world/v22/series/FRED/{series_code}?observations=1"
+            r = HTTP.get(url, headers=headers, timeout=12)
+            if r.ok:
+                data = r.json()
+                docs = data.get("series", {}).get("docs", [])
+                if docs:
+                    periods = docs[0].get("period", [])
+                    values = docs[0].get("value", [])
+                    db_rows = []
+                    for p, v in zip(periods, values):
+                        if v is not None and str(v) not in ("NA", "nan", "None", "."):
+                            try:
+                                db_rows.append({"date": str(p)[:7], "raw": float(v)})
+                            except ValueError:
+                                continue
+                    if len(db_rows) > len(rows):
+                        rows = db_rows
+        except Exception as e:
+            print(f"[info] DBnomics fallback ({series_code}): {e}", file=sys.stderr)
 
     if not rows:
         return []
@@ -561,43 +568,61 @@ def fetch_treasury_10y_3y() -> list[dict]:
 
 
 def fetch_macro_indicators_3y() -> list[dict]:
-    """주가에 영향도가 큰 핵심 거시경제 지표 4종 최근 3년 Trend 수집"""
+    """주가에 영향도가 큰 핵심 거시경제 지표(CPI, PPI, FOMC 기준금리, 고용지수, 실업률, 10년물 국채금리) 3년 Trend 수집"""
     specs = [
         {
             "id": "CPIAUCSL",
-            "shortName": "미국 CPI (소비자물가)",
+            "shortName": "미국 CPI (YoY)",
             "name": "미국 소비자물가지수 (CPI YoY)",
             "unit": "%",
             "yoy": True,
             "color": "#f43f5e",
-            "desc": "연준(Fed) 금리 인하·인상 속도를 결정짓는 가장 직접적인 인플레이션 지표 (목표치 2.0%)",
+            "desc": "연준(Fed) 금리 경로와 인플레이션 둔화·재가속 여부를 가늠하는 핵심 소비자물가 지표 (전년동월비 %)",
         },
         {
             "id": "PPIACO",
-            "shortName": "미국 PPI (생산자물가)",
+            "shortName": "미국 PPI (YoY)",
             "name": "미국 생산자물가지수 (PPI YoY)",
             "unit": "%",
             "yoy": True,
             "color": "#fbbf24",
-            "desc": "기업의 원가 부담(마진 압박)과 향후 CPI 방향을 1~3개월 선행해서 보여주는 도매물가 지표",
+            "desc": "기업 원가 부담 및 향후 소비자물가(CPI) 방향을 선행적으로 보여주는 도매물가 지표 (전년동월비 %)",
         },
         {
             "id": "FEDFUNDS",
-            "shortName": "미국 기준금리 (Fed)",
-            "name": "미국 기준금리 (Fed Funds Rate)",
+            "shortName": "FOMC 기준금리",
+            "name": "미국 FOMC 기준금리 (Effective Fed Funds Rate)",
             "unit": "%",
             "yoy": False,
             "color": "#38bdf8",
-            "desc": "글로벌 시장 유동성과 주식 할인율의 기준점 — 금리 인하 사이클 진입 시 성장주 밸류에이션 확장",
+            "desc": "연준 통화정책 기조와 주식 할인율·유동성 환경을 결정하는 기준금리 수준 (%)",
+        },
+        {
+            "id": "PAYEMS",
+            "shortName": "고용지수 (비농업 YoY)",
+            "name": "미국 비농업 고용지수 (Nonfarm Payrolls YoY)",
+            "unit": "%",
+            "yoy": True,
+            "color": "#34d399",
+            "desc": "미국 실물경기와 노동시장 고용 모멘텀을 보여주는 비농업 고용자 수 전년동월비 증감률 (%)",
+        },
+        {
+            "id": "UNRATE",
+            "shortName": "미국 실업률",
+            "name": "미국 공식 실업률 (Unemployment Rate)",
+            "unit": "%",
+            "yoy": False,
+            "color": "#fb923c",
+            "desc": "고용 둔화 속도 및 경기침체 리스크를 판단할 때 FOMC가 주목하는 핵심 노동지표 (%)",
         },
         {
             "id": "DGS10",
-            "shortName": "미국 10년물 국채금리",
-            "name": "미국 10년물 국채금리 (10Y Yield)",
+            "shortName": "미국 10년물 국채",
+            "name": "미국 10년물 국채금리 (10Y Treasury Yield)",
             "unit": "%",
             "yoy": False,
             "color": "#a855f7",
-            "desc": "빅테크(NVDA·GOOG·TSLA) 및 레버리지(TQQQ) 주가와 역상관성이 매우 높은 장기 시장금리",
+            "desc": "성장주·테크주 밸류에이션과 채권·주식 간 자산배분 흐름에 직결되는 장기 시장금리 (%)",
         },
     ]
 
@@ -1022,7 +1047,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       </div>
     </header>
 
-    <!-- 종목 선택 카드 그리드 -->
     <section class="mb-6">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
         <span class="text-xs font-bold text-slate-200">📌 종목 선택 (카드를 터치하면 캔들차트·타점·뉴스·전용일정 전환)</span>
@@ -1036,7 +1060,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       <div id="tickerTabs" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3"></div>
     </section>
 
-    <!-- 핵심 요약 카드 -->
     <section class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
         <div class="text-xs text-slate-400">현재가 (전일비)</div>
@@ -1058,7 +1081,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       </div>
     </section>
 
-    <!-- 1. 일봉 캔들차트 & 백테스트 내역 -->
     <section class="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6">
       <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-3.5 md:p-4">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -1127,7 +1149,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       </div>
     </section>
 
-    <!-- 2. 선택 종목 글로벌 주요 뉴스 브리핑 -->
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-4">
         <div>
@@ -1141,7 +1162,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       <div id="newsList" class="grid grid-cols-1 md:grid-cols-2 gap-3.5"></div>
     </section>
 
-    <!-- 3. 선택 종목 전용 실적 발표일 & 배당·수급 일정 -->
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
       <div class="mb-3">
         <h3 id="eventsSectionTitle" class="font-bold text-base text-white">📅 선택 종목 전용 실적 발표일 & 핵심 일정</h3>
@@ -1150,12 +1170,11 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       <div id="eventsList" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
     </section>
 
-    <!-- 4. 주식 시장 핵심 거시경제 지표 최근 3년 Trend (선택형 + 잠금/스크롤 지원) -->
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
           <h3 class="font-bold text-base text-white">🌐 주식 시장 핵심 거시경제 지표 최근 3년 Trend (연준/공식 데이터)</h3>
-          <p class="text-xs text-slate-400 mt-0.5">아래 지표 카드를 선택하고 차트 잠금을 해제하면 3년 추이를 좌우로 스크롤·확대해 볼 수 있습니다</p>
+          <p class="text-xs text-slate-400 mt-0.5">CPI · PPI · FOMC 기준금리 · 고용지수 · 실업률 · 10년물 국채금리 카드를 선택해 3년 추이를 확인하세요</p>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <button id="toggleMacroZoomBtn" onclick="toggleMacroZoomMode()" class="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700 transition">
@@ -1167,10 +1186,8 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
         </div>
       </div>
 
-      <!-- 거시지표 선택 카드 4개 -->
-      <div id="macroTabs" class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4"></div>
+      <div id="macroTabs" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-4"></div>
 
-      <!-- 선택된 거시지표 인터랙티브 캔버스 영역 -->
       <div id="macroInteractiveZone" class="chart-scroll-safe rounded-xl border-2 border-dashed border-slate-700/90 bg-slate-950/80 p-3.5 md:p-4 mx-1 sm:mx-2 transition-colors">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2 pb-2 border-b border-slate-800/80">
           <div>
@@ -1189,7 +1206,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       </div>
     </section>
 
-    <!-- 5. 글로벌 주식 시장 공통 주요 지표·FOMC 발표 일정 (종목 변경해도 고정) -->
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
       <div class="flex flex-wrap items-center justify-between gap-1 mb-3">
         <div>
@@ -1203,7 +1219,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       <div id="commonEventsList" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
     </section>
 
-    <!-- 6. 전 종목 요약 테이블 -->
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
       <h3 class="font-bold text-sm text-white mb-3">📋 전 종목 현재 판단 & 3년 백테스트 요약</h3>
       <table class="w-full text-left text-xs">
@@ -1412,7 +1427,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
           item.action = "💰 익절 매도";
           item.signalType = "sell";
           item.comment = "과열권 진입 후 20일선 이탈, 수익 확정 권장";
-        }} else if (last > ma120) {{
+        }} else if (last > m120) {{
           item.action = "✊ 보유 유지";
           item.signalType = "hold";
           item.comment = `120선 위 상승 추세 유효, 홀딩 우선 (손절선: ${{fmtMoney(stopPrice, item.currency)}})`;
@@ -1835,7 +1850,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       `).join("");
     }}
 
-    // ================= 거시경제 지표 인터랙티브 차트 (선택형 + 잠금/해제) =================
     function toggleMacroZoomMode() {{
       isMacroZoomEnabled = !isMacroZoomEnabled;
       const zone = document.getElementById("macroInteractiveZone");
@@ -1891,7 +1905,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       const tabsEl = document.getElementById("macroTabs");
       const macros = RAW_DATA.macro || [];
       if (!macros.length) {{
-        tabsEl.innerHTML = `<div class="col-span-4 text-center text-xs text-slate-400 py-4">거시경제 지표 데이터가 없습니다.</div>`;
+        tabsEl.innerHTML = `<div class="col-span-6 text-center text-xs text-slate-400 py-4">거시경제 지표 데이터가 없습니다.</div>`;
         return;
       }}
 
@@ -1901,12 +1915,12 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
         return `
           <button type="button" class="macro-card-btn ${{idx === currentMacroIdx ? "active" : ""}}" onclick="selectMacroIndicator(${{idx}}, null)">
             <div class="flex items-center justify-between gap-1 w-full">
-              <span class="font-bold text-xs md:text-sm text-white truncate">${{m.shortName || m.name}}</span>
+              <span class="font-bold text-xs text-white truncate">${{m.shortName || m.name}}</span>
               <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: ${{m.color}}"></span>
             </div>
             <div class="flex items-baseline justify-between mt-2 w-full">
-              <span class="text-base md:text-lg font-extrabold text-white">${{m.latest}}${{m.unit}}</span>
-              <span class="text-[11px] font-semibold ${{diffColor}}">전월비 ${{sign}}${{m.diff}}%p</span>
+              <span class="text-base font-extrabold text-white">${{m.latest}}${{m.unit}}</span>
+              <span class="text-[11px] font-semibold ${{diffColor}}">${{sign}}${{m.diff}}%p</span>
             </div>
           </button>
         `;
@@ -2001,7 +2015,6 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       }});
     }}
 
-    // ================= 일봉 캔들차트 & 보조지표 렌더링 =================
     function renderAllCharts(idx, preserveRange = null) {{
       const {{ item, bt }} = results[idx];
       currentItem = item;
