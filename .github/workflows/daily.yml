@@ -61,4 +61,3 @@ jobs:
             git commit -m "chore: update real-time stock dashboard"
             git push
           fi
-```
