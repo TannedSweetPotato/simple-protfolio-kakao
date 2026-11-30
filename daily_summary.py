@@ -579,13 +579,47 @@ def analyze_indicators(
 
 
 def fetch_stock_dataset(stock_id: str, name: str, ticker: str, currency: str) -> dict | None:
+    """Yahoo Finance Chart API 직접 호출 우선 + yfinance 백업으로 100% 실제 일봉 시세 확보"""
     try:
-        hist = yf.Ticker(ticker).history(period="1y").dropna()
-        if len(hist) < 121:
-            return None
+        dates, closes, highs, lows, volumes = None, None, None, None, None
 
-        dates = [idx.strftime("%Y-%m-%d") for idx in hist.index]
-        closes, highs, lows, volumes = hist["Close"], hist["High"], hist["Low"], hist["Volume"]
+        # 1차 시도: Yahoo Finance v8 Chart API 직접 호출 (GitHub Actions IP 차단 우회 헤더 포함)
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+            res = requests.get(url, params={"range": "1y", "interval": "1d"}, headers=headers, timeout=12)
+            if res.ok:
+                result = res.json()["chart"]["result"][0]
+                timestamps = result["timestamp"]
+                quote = result["indicators"]["quote"][0]
+                rows = []
+                for ts, c, h, l, v in zip(timestamps, quote["close"], quote["high"], quote["low"], quote["volume"]):
+                    if c is not None:
+                        dt_str = datetime.fromtimestamp(ts, tz=KST).strftime("%Y-%m-%d")
+                        rows.append((dt_str, float(c), float(h or c), float(l or c), float(v or 0)))
+                if len(rows) >= 121:
+                    dates = [r[0] for r in rows]
+                    closes = pd.Series([r[1] for r in rows])
+                    highs = pd.Series([r[2] for r in rows])
+                    lows = pd.Series([r[3] for r in rows])
+                    volumes = pd.Series([r[4] for r in rows])
+        except Exception as api_err:
+            print(f"[info] {ticker} chart API fallback to yfinance: {api_err}", file=sys.stderr)
+
+        # 2차 백업: yfinance 다운로드
+        if closes is None or len(closes) < 121:
+            hist = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
+            if isinstance(hist.columns, pd.MultiIndex):
+                hist.columns = hist.columns.get_level_values(0)
+            hist = hist.dropna(subset=["Close"])
+            if len(hist) < 121:
+                print(f"[warn] {ticker}: 데이터 부족 ({len(hist)}일)", file=sys.stderr)
+                return None
+            dates = [idx.strftime("%Y-%m-%d") for idx in hist.index]
+            closes = hist["Close"].reset_index(drop=True)
+            highs = hist["High"].reset_index(drop=True)
+            lows = hist["Low"].reset_index(drop=True)
+            volumes = hist["Volume"].reset_index(drop=True)
 
         ma120 = closes.rolling(window=120).mean().bfill()
         ma20 = closes.rolling(window=20).mean().bfill()
@@ -679,10 +713,7 @@ def update_web_dashboard(all_datasets: list[dict]) -> None:
     json_str = json.dumps(payload, ensure_ascii=False)
     rendered_html = HTML_TEMPLATE.replace("__REAL_DATA_JSON__", json_str)
     html_path.write_text(rendered_html, encoding="utf-8")
-    print(f"[웹앱 자동 생성 완료] docs/index.html ({len(all_datasets)}개 종목 실제 시세 반영)")
-
-
-def build_messages(datasets_by_id: dict[str, dict], market: str = "all") -> list[str]:
+def build_messages(datasets_by_id: dict[str, dict], dashboard_url: str, market: str = "all") -> list[str]:
     sections = []
     if market in ("all", "kr"):
         kr_items = [datasets_by_id[h[0]]["kakao_text"] if h[0] in datasets_by_id else f"{h[1]} 조회 실패" for h in HOLDINGS if h[2] == "KRW"]
@@ -713,6 +744,9 @@ def build_messages(datasets_by_id: dict[str, dict], market: str = "all") -> list
                     cur = f"{header}(계속)\n{item}"
     if cur:
         messages.append(cur)
+
+    # 마지막 안내 메시지에 실제 주가 백테스트 웹앱 링크를 텍스트로 직접 포함하여 발송
+    messages.append(f"📊 실제 주가 백테스트 차트·타점 웹앱\n아래 링크를 눌러 확인하세요:\n{dashboard_url}")
     return messages
 
 
@@ -770,7 +804,7 @@ if __name__ == "__main__":
     datasets_map = {d["id"]: d for d in all_datasets}
     dashboard_url = get_dashboard_url()
     token = refresh_access_token()
-    messages = build_messages(datasets_map, market=args.market)
+    messages = build_messages(datasets_map, dashboard_url=dashboard_url, market=args.market)
     for msg in messages:
         send_kakao(token, msg, dashboard_url)
     print(f"[{args.market.upper()}] 전송 완료 (총 {len(messages)}건 / 링크: {dashboard_url})")
