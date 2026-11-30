@@ -229,6 +229,10 @@ def btc_line() -> str:
         return f"■ BTC {last:,.0f}원 ({arrow(pct)}{abs(pct):.1f}%)\n{info}"
 
     except Exception as e:
+        print(f"[warn] BTC: {e}", file=sys.stderr)
+        return "BTC 조회 실패"
+
+
 def build_messages(market: str = "all") -> list[str]:
     """
     시장 구분(kr, us, btc, all)에 맞춰 카카오톡 전송용 메시지 리스트 생성
