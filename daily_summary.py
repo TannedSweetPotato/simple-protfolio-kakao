@@ -1400,7 +1400,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
           item.comment = "추세 강도 부족 또는 조정 구간, 20일선·120선 회복 대기";
         }}
       }} else if (item.group === "growth") {{
-        if ((prev <= m120Prev && last > m120 && vol >= 1.3) || (isBull && adx >= 22 && vol >= 1.4 and rsi < 68)) {{
+        if ((prev <= m120Prev && last > m120 && vol >= 1.3) || (isBull && adx >= 22 && vol >= 1.4 && rsi < 68)) {{
           item.action = "✅ 매수 진입";
           item.signalType = "buy";
           item.comment = "120선 돌파 또는 정배열 눌림목 반등! 추세 매수 유효";
