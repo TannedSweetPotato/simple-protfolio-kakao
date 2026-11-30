@@ -2,19 +2,52 @@ name: daily-portfolio-kakao
 
 on:
   schedule:
-    - cron: "0 23 * * *"   # UTC 23:00 = 한국 시간 매일 오전 08:00
+    # 1. 한국 주식 + 비트코인: 한국시간(KST) 평일(월~금) 오전 09:05 실행 (UTC 00:05)
+    - cron: "5 0 * * 1-5"
+    # 2. 미국 주식: 한국시간(KST) 화~토 오후 23:35 실행 (UTC 14:35, 미국 정규장 23:30 개장 직후)
+    # ※ 미국 서머타임 기간(3월~11월)에는 "35 13 * * 2-6" (KST 22:35)로 조정하면 더 정확합니다.
+    - cron: "35 14 * * 2-6"
+
   workflow_dispatch:        # 수동 실행(테스트)용
+    inputs:
+      market:
+        description: "테스트할 시장 선택 (all, kr, us, btc)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - kr
+          - us
+          - btc
 
 jobs:
   send:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install yfinance requests
-      - run: python daily_summary.py
+
+      # RSI 및 이동평균선 계산을 위해 pandas 패키지 포함 설치
+      - run: pip install yfinance requests pandas
+
+      # 스케줄 시간대(UTC 기준) 또는 수동 입력값에 따라 시장 자동 분기 실행
+      - name: Run Market Alert
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            MARKET="${{ github.event.inputs.market }}"
+            python daily_summary.py --market "$MARKET"
+          elif [ "${{ github.event.schedule }}" == "5 0 * * 1-5" ]; then
+            # 한국 장 개장 시 한국 주식 + 비트코인 함께 전송
+            python daily_summary.py --market kr
+            python daily_summary.py --market btc
+          else
+            # 미국 장 개장 시 미국 주식 전송
+            python daily_summary.py --market us
+          fi
         env:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
