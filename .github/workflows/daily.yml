@@ -1,1 +1,21 @@
+name: daily-portfolio-kakao
 
+on:
+  schedule:
+    - cron: "0 23 * * *"   # UTC 23:00 = 한국 시간 매일 오전 08:00
+  workflow_dispatch:        # 수동 실행(테스트)용
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yfinance requests
+      - run: python daily_summary.py
+        env:
+          KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+          KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
+          KAKAO_CLIENT_SECRET: ${{ secrets.KAKAO_CLIENT_SECRET }}
