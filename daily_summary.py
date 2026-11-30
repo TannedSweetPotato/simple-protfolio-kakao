@@ -1,8 +1,9 @@
-"""보유 주식 + 비트코인 요약을 카카오톡 '나에게 보내기'로 전송."""
+"""보유 주식 + 비트코인 120일 이평선 및 핵심 보조지표(RSI, 20MA, 거래량) 요약을 카카오톡으로 전송."""
 import json
 import os
 import sys
 
+import pandas as pd
 import requests
 import yfinance as yf
 
@@ -19,43 +20,166 @@ HOLDINGS = [
     ("SPXL", "SPXL", "USD"),
 ]
 
-KAKAO_TEXT_LIMIT = 200  # 기본 텍스트 템플릿 글자 수 제한
+# 카카오톡 기본 텍스트 템플릿 글자 수 제한 (최대 200자, 안전을 위해 195자로 설정)
+KAKAO_TEXT_LIMIT = 195
 
 
 def arrow(pct: float) -> str:
+    """등락률 부호에 따른 화살표 반환"""
     return "▲" if pct > 0 else "▼" if pct < 0 else "-"
 
 
 def fmt_price(price: float, currency: str) -> str:
+    """통화에 맞춘 가격 포맷팅"""
     return f"{price:,.0f}원" if currency == "KRW" else f"${price:,.2f}"
 
 
+def calc_rsi(series: pd.Series, period: int = 14) -> float:
+    """Wilder's Smoothing 방식의 RSI(14) 계산"""
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(com=period - 1, min_periods=period).mean()
+    avg_loss = loss.ewm(com=period - 1, min_periods=period).mean()
+    rs = avg_gain / avg_loss
+    rsi = 100 - (100 / (1 + rs))
+    return float(rsi.iloc[-1])
+
+
+def analyze_indicators(
+    last: float,
+    prev: float,
+    ma120_curr: float,
+    ma120_prev: float,
+    ma20_curr: float,
+    rsi: float,
+    vol_ratio: float,
+) -> str:
+    """
+    120일 이평선 + 20일 이평선 + RSI(14) + 거래량 비율 종합 분석
+    """
+    diff_120 = (last / ma120_curr - 1) * 100
+    is_bull_align = last > ma20_curr > ma120_curr  # 정배열 여부
+
+    # 1. 기본 120선 위치 및 돌파 상태 판별
+    if prev <= ma120_prev and last > ma120_curr:
+        if vol_ratio >= 1.5 and rsi < 70:
+            status = "🔥강력상향돌파(거래량↑)"
+        else:
+            status = "🚨120선 상향돌파"
+    elif prev >= ma120_prev and last < ma120_curr:
+        status = "💧120선 하향돌파(매도검토)"
+    elif last > ma120_curr:
+        if rsi >= 70:
+            status = "⚠️120선위(단기과열)"
+        elif is_bull_align:
+            status = "📈정배열상승"
+        else:
+            status = "120선위(단기조정)"
+    else:
+        if rsi <= 30:
+            status = "💎120선아래(과매도반등주목)"
+        else:
+            status = "❄️120선아래"
+
+    # 2. 상세 보조지표 문자열 조립 (이격도, RSI, 거래량배수)
+    return f"[{status} {diff_120:+.1f}% | RSI:{rsi:.0f} | 거래:{vol_ratio:.1f}x]"
+
+
 def stock_line(name: str, ticker: str, currency: str) -> str:
+    """개별 주식의 현재가, 등락률 및 종합 보조지표 상태 반환"""
     try:
-        closes = yf.Ticker(ticker).history(period="7d")["Close"].dropna()
-        last, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
+        hist = yf.Ticker(ticker).history(period="1y").dropna()
+        if len(hist) < 121:
+            return f"{name}: 데이터 부족"
+
+        closes = hist["Close"]
+        volumes = hist["Volume"]
+
+        last = float(closes.iloc[-1])
+        prev = float(closes.iloc[-2])
         pct = (last / prev - 1) * 100
-        return f"{name} {fmt_price(last, currency)} {arrow(pct)}{abs(pct):.1f}%"
-    except Exception as e:  # 한 종목 실패해도 나머지는 전송
+
+        # 이동평균선 (120일, 20일)
+        ma120 = closes.rolling(window=120).mean()
+        ma20 = closes.rolling(window=20).mean()
+
+        # RSI (14일)
+        rsi = calc_rsi(closes, 14)
+
+        # 거래량 비율 (당일 거래량 / 최근 20일 평균 거래량)
+        vol_avg20 = float(volumes.rolling(window=20).mean().iloc[-1])
+        vol_curr = float(volumes.iloc[-1])
+        vol_ratio = (vol_curr / vol_avg20) if vol_avg20 > 0 else 1.0
+
+        info = analyze_indicators(
+            last=last,
+            prev=prev,
+            ma120_curr=float(ma120.iloc[-1]),
+            ma120_prev=float(ma120.iloc[-2]),
+            ma20_curr=float(ma20.iloc[-1]),
+            rsi=rsi,
+            vol_ratio=vol_ratio,
+        )
+        return f"{name} {fmt_price(last, currency)}({arrow(pct)}{abs(pct):.1f}%)\n ↳{info}"
+
+    except Exception as e:
         print(f"[warn] {ticker}: {e}", file=sys.stderr)
         return f"{name} 조회 실패"
 
 
 def btc_line() -> str:
+    """업비트 API를 이용한 비트코인 현재가 및 종합 보조지표 상태 반환"""
     try:
-        r = requests.get(
+        # 1. 현재가 및 24시간 등락률
+        ticker_res = requests.get(
             "https://api.upbit.com/v1/ticker", params={"markets": "KRW-BTC"}, timeout=10
         )
-        r.raise_for_status()
-        d = r.json()[0]
-        pct = d["signed_change_rate"] * 100  # 24시간 기준
-        return f"BTC {d['trade_price']:,.0f}원 {arrow(pct)}{abs(pct):.1f}%"
+        ticker_res.raise_for_status()
+        ticker_data = ticker_res.json()[0]
+        last = float(ticker_data["trade_price"])
+        pct = float(ticker_data["signed_change_rate"]) * 100
+
+        # 2. 일봉 캔들 150개 조회 (RSI 안정화 및 120일 이평선 계산용)
+        candle_res = requests.get(
+            "https://api.upbit.com/v1/candles/days",
+            params={"market": "KRW-BTC", "count": 150},
+            timeout=10,
+        )
+        candle_res.raise_for_status()
+        # 업비트는 최신순으로 반환하므로 과거->최신 순으로 역순 정렬
+        candles = list(reversed(candle_res.json()))
+
+        closes = pd.Series([float(c["trade_price"]) for c in candles])
+        volumes = pd.Series([float(c["candle_acc_trade_volume"]) for c in candles])
+
+        prev = float(closes.iloc[-2])
+        ma120 = closes.rolling(window=120).mean()
+        ma20 = closes.rolling(window=20).mean()
+        rsi = calc_rsi(closes, 14)
+
+        vol_avg20 = float(volumes.rolling(window=20).mean().iloc[-1])
+        vol_curr = float(volumes.iloc[-1])
+        vol_ratio = (vol_curr / vol_avg20) if vol_avg20 > 0 else 1.0
+
+        info = analyze_indicators(
+            last=last,
+            prev=prev,
+            ma120_curr=float(ma120.iloc[-1]),
+            ma120_prev=float(ma120.iloc[-2]),
+            ma20_curr=float(ma20.iloc[-1]),
+            rsi=rsi,
+            vol_ratio=vol_ratio,
+        )
+        return f"BTC {last:,.0f}원({arrow(pct)}{abs(pct):.1f}%)\n ↳{info}"
+
     except Exception as e:
         print(f"[warn] BTC: {e}", file=sys.stderr)
         return "BTC 조회 실패"
 
 
 def build_messages() -> list[str]:
+    """카카오톡 전송용 메시지 리스트 생성 (글자 수 제한 자동 분할)"""
     kr = [stock_line(*h) for h in HOLDINGS if h[2] == "KRW"]
     us = [stock_line(*h) for h in HOLDINGS if h[2] == "USD"]
     sections = [
@@ -63,7 +187,7 @@ def build_messages() -> list[str]:
         "[미국 주식]\n" + "\n".join(us),
         "[비트코인]\n" + btc_line(),
     ]
-    # 200자 제한에 맞게 섹션 단위로 묶고, 넘으면 줄 단위로 분할
+
     messages, cur = [], ""
     for sec in sections:
         for chunk in split_long(sec):
@@ -78,6 +202,7 @@ def build_messages() -> list[str]:
 
 
 def split_long(sec: str) -> list[str]:
+    """섹션 길이가 제한을 넘을 경우 줄 단위로 분할"""
     if len(sec) <= KAKAO_TEXT_LIMIT:
         return [sec]
     header, *lines = sec.split("\n")
@@ -93,6 +218,7 @@ def split_long(sec: str) -> list[str]:
 
 
 def refresh_access_token() -> str:
+    """카카오 액세스 토큰 갱신"""
     data = {
         "grant_type": "refresh_token",
         "client_id": os.environ["KAKAO_REST_API_KEY"],
@@ -106,7 +232,6 @@ def refresh_access_token() -> str:
     r.raise_for_status()
     body = r.json()
     if "refresh_token" in body:
-        # 리프레시 토큰 만료가 임박하면 새 토큰이 내려옴 -> Secret 교체 필요
         print(
             "[알림] 새 refresh_token이 발급되었습니다. "
             "KAKAO_REFRESH_TOKEN 값을 아래로 교체하세요:\n" + body["refresh_token"],
@@ -116,6 +241,7 @@ def refresh_access_token() -> str:
 
 
 def send_kakao(access_token: str, text: str) -> None:
+    """카카오톡 나에게 보내기 API 호출"""
     template = {
         "object_type": "text",
         "text": text,
@@ -135,6 +261,7 @@ def send_kakao(access_token: str, text: str) -> None:
 
 if __name__ == "__main__":
     token = refresh_access_token()
-    for msg in build_messages():
+    messages = build_messages()
+    for msg in messages:
         send_kakao(token, msg)
-    print("전송 완료")
+    print(f"전송 완료 (총 {len(messages)}건의 메시지)")
