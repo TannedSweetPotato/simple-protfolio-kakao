@@ -2553,11 +2553,174 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       }});
     }}
 
-    renderTabsAndSummaryTable();
+renderTabsAndSummaryTable();
     renderCommonMarketEvents();
     renderMacroTabs();
     if ((RAW_DATA.macro || []).length > 0) selectMacroIndicator(0, null);
     if (results.length > 0) selectTicker(0);
+
+    const CUSTOM_TICKER_STORAGE_KEY = "custom_watchlist_items_v1";
+
+    function updateGithubIssueSyncLink() {{
+      const linkEl = document.getElementById("githubSyncIssueLink");
+      if (!linkEl) return;
+      const saved = JSON.parse(localStorage.getItem(CUSTOM_TICKER_STORAGE_KEY) || "[]");
+      const baseIds = new Set((RAW_DATA.items || []).map(x => x.id.toUpperCase()));
+      const extraOnly = saved.filter(x => !baseIds.has(String(x.id).toUpperCase()));
+      if (!extraOnly.length) {{
+        linkEl.href = "#";
+        linkEl.classList.add("opacity-50", "pointer-events-none");
+        return;
+      }}
+      linkEl.classList.remove("opacity-50", "pointer-events-none");
+      const specLine = extraOnly
+        .map(x => `${{x.id}}:${{x.name}}:${{x.group}}:false`)
+        .join(", ");
+      const repoPath = location.hostname.endsWith(".github.io")
+        ? `${{location.hostname.split(".")[0]}}/${{location.pathname.split("/").filter(Boolean)[0] || ""}}`
+        : "";
+      if (repoPath && !repoPath.endsWith("/")) {{
+        const title = encodeURIComponent(`[ADD-TICKER] ${{extraOnly.map(x => x.id).join(", ")}}`);
+        const body = encodeURIComponent(`${{specLine}}\n\n위 티커를 관심종목에 영구 반영합니다.`);
+        linkEl.href = `https://github.com/${{repoPath}}/issues/new?title=${{title}}&body=${{body}}`;
+      }}
+    }}
+
+    async function fetchYahooHistory3YJs(ticker) {{
+      const target = `https://query1.finance.yahoo.com/v8/finance/chart/${{encodeURIComponent(ticker)}}?range=3y&interval=1d&includeAdjustedClose=false`;
+      const proxies = [
+        `https://api.allorigins.win/raw?url=${{encodeURIComponent(target)}}`,
+        `https://corsproxy.io/?${{encodeURIComponent(target)}}`
+      ];
+      for (const url of proxies) {{
+        try {{
+          const res = await fetch(url, {{ cache: "no-store" }});
+          if (!res.ok) continue;
+          const data = await res.json();
+          const r = data.chart.result[0];
+          const ts = r.timestamp || [];
+          const q = r.indicators.quote[0] || {{}};
+          const isKrw = ticker.toUpperCase().endsWith(".KS") || ticker.toUpperCase().endsWith(".KQ");
+
+          const dates = [], opens = [], highs = [], lows = [], closes = [], vols = [];
+          for (let i = 0; i < ts.length; i++) {{
+            if (q.close[i] == null) continue;
+            const d = new Date(ts[i] * 1000).toISOString().slice(0, 10);
+            dates.push(d);
+            opens.push(Number((q.open[i] ?? q.close[i]).toFixed(2)));
+            highs.push(Number((q.high[i] ?? q.close[i]).toFixed(2)));
+            lows.push(Number((q.low[i] ?? q.close[i]).toFixed(2)));
+            closes.push(Number(q.close[i].toFixed(2)));
+            vols.push(Number(q.volume[i] ?? 0));
+          }}
+          if (!closes.length) continue;
+
+          const ma20 = closes.map((_, i) => {{
+            const s = closes.slice(Math.max(0, i - 19), i + 1);
+            return Number((s.reduce((a, b) => a + b, 0) / s.length).toFixed(2));
+          }});
+          const ma120 = closes.map((_, i) => {{
+            const s = closes.slice(Math.max(0, i - 119), i + 1);
+            return Number((s.reduce((a, b) => a + b, 0) / s.length).toFixed(2));
+          }});
+          const rsi = calcRsiArray(closes, 14);
+          const volAvg20 = vols.map((_, i) => {{
+            const s = vols.slice(Math.max(0, i - 19), i + 1);
+            return s.reduce((a, b) => a + b, 0) / s.length || 1;
+          }});
+          const volRatio = vols.map((v, i) => Number((v / (volAvg20[i] || 1)).toFixed(2)));
+          const adx = new Array(closes.length).fill(24.0);
+          const atr = closes.map((c, i) => i === 0 ? 0 : Number(Math.abs(c - closes[i - 1]).toFixed(2)));
+
+          const last = closes[closes.length - 1];
+          const prev = closes.length >= 2 ? closes[closes.length - 2] : last;
+          const pct = prev > 0 ? Number((((last - prev) / prev) * 100).toFixed(2)) : 0;
+
+          return {{
+            id: ticker.toUpperCase(),
+            name: "",
+            sourceLabel: `Yahoo Finance (${{ticker.toUpperCase()}}, 브라우저 추가)`,
+            currency: isKrw ? "KRW" : "USD",
+            group: "growth",
+            last,
+            pct,
+            action: "⏸️ 관망 (진입 대기)",
+            signalType: "wait",
+            comment: "사용자 추가 종목",
+            news: [],
+            events: [],
+            dates, opens, highs, lows, closes, ma120, ma20, rsi, volRatio, adx, atr
+          }};
+        }} catch (e) {{}}
+      }}
+      return null;
+    }}
+
+    async function addCustomTicker() {{
+      const rawTicker = document.getElementById("customTickerInput").value.trim().toUpperCase();
+      const customName = document.getElementById("customNameInput").value.trim();
+      const group = document.getElementById("customGroupSelect").value;
+      const statusEl = document.getElementById("customTickerStatus");
+
+      if (!rawTicker) {{
+        statusEl.textContent = "티커를 먼저 입력해 주세요.";
+        return;
+      }}
+      if (results.some(r => r.item.id.toUpperCase() === rawTicker)) {{
+        statusEl.textContent = `${{rawTicker}}는 이미 목록에 있습니다.`;
+        return;
+      }}
+
+      statusEl.textContent = `${{rawTicker}} 데이터 조회 중...`;
+      const item = await fetchYahooHistory3YJs(rawTicker);
+      if (!item) {{
+        statusEl.textContent = `${{rawTicker}} 조회 실패 (티커명을 확인해 주세요).`;
+        return;
+      }}
+
+      item.name = customName || rawTicker;
+      item.group = group;
+      evaluateLatestSignal(item);
+
+      results.push({{ item, bt: runBacktest3Y(item) }});
+
+      const saved = JSON.parse(localStorage.getItem(CUSTOM_TICKER_STORAGE_KEY) || "[]");
+      saved.push(item);
+      localStorage.setItem(CUSTOM_TICKER_STORAGE_KEY, JSON.stringify(saved));
+
+      document.getElementById("customTickerInput").value = "";
+      document.getElementById("customNameInput").value = "";
+      statusEl.textContent = `${{item.name}}(${{item.id}}) 추가 완료! GitHub 반영 버튼으로 영구 저장 가능`;
+
+      updateGithubIssueSyncLink();
+      renderTabsAndSummaryTable();
+      selectTicker(results.length - 1);
+    }}
+
+    function clearCustomTickers() {{
+      localStorage.removeItem(CUSTOM_TICKER_STORAGE_KEY);
+      results = RAW_DATA.items.map(item => ({{ item, bt: runBacktest3Y(item) }}));
+      updateGithubIssueSyncLink();
+      renderTabsAndSummaryTable();
+      if (results.length > 0) selectTicker(0);
+      document.getElementById("customTickerStatus").textContent = "브라우저 추가 종목이 초기화되었습니다.";
+    }}
+
+    (function restoreCustomTickers() {{
+      try {{
+        const saved = JSON.parse(localStorage.getItem(CUSTOM_TICKER_STORAGE_KEY) || "[]");
+        if (Array.isArray(saved) && saved.length > 0) {{
+          saved.forEach(item => {{
+            if (!results.some(r => r.item.id === item.id)) {{
+              results.push({{ item, bt: runBacktest3Y(item) }});
+            }}
+          }});
+          renderTabsAndSummaryTable();
+          if (results.length > 0) selectTicker(0);
+        }}
+      }} catch (e) {{}}
+      updateGithubIssueSyncLink();
+    }})();
   </script>
 </body>
 </html>
