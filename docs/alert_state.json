@@ -1,0 +1,22 @@
+{
+  "signals": {
+    "삼성전자": "sell",
+    "SK하이닉스": "sell",
+    "AXP": "sell",
+    "GOOG": "sell",
+    "NVDA": "sell",
+    "PLTR": "hold",
+    "TQQQ": "sell",
+    "TSLA": "hold",
+    "SPXL": "sell",
+    "SOXL": "sell",
+    "ANT": "hold",
+    "BTC": "sell"
+  },
+  "sent_keys": {
+    "spike:2026-12-07:NVDA:down": "2026-12-07T13:58:23.180295+00:00",
+    "spike:2026-12-07:TQQQ:down": "2026-12-07T13:58:23.180295+00:00",
+    "spike:2026-12-07:SOXL:down": "2026-12-07T13:58:23.180295+00:00",
+    "spike:2026-12-07:ANT:up": "2026-12-07T13:58:23.180295+00:00"
+  }
+}
