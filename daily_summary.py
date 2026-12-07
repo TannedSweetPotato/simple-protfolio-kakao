@@ -63,7 +63,13 @@ def append_tickers_to_holdings(raw_specs: str) -> int:
         return 0
 
     existing_tickers = {t for _, t, _, _, _ in HOLDINGS}
-    saved = json.loads(open(CUSTOM_TICKER_FILE, "r", encoding="utf-8").read()) if os.path.exists(CUSTOM_TICKER_FILE) else []
+    saved = []
+    if os.path.exists(CUSTOM_TICKER_FILE):
+        try:
+            with open(CUSTOM_TICKER_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except Exception:
+            saved = []
     saved_tickers = {str(x.get("ticker", "")).upper() for x in saved}
 
     added = 0
