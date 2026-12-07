@@ -1268,6 +1268,37 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
           <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-slate-400"></span>관망</span>
         </div>
       </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5 mb-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
+          <span class="text-xs font-bold text-emerald-300">➕ 티커 직접 입력으로 관심종목 추가 (브라우저 즉시 반영 + GitHub 연동)</span>
+          <span id="customTickerStatus" class="text-[11px] text-slate-400">예: COIN, IONQ, 000270.KS</span>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <input id="customTickerInput" type="text" placeholder="티커 입력 (예: COIN, 000270.KS)"
+            class="flex-1 min-w-[160px] bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded-lg px-3 py-2 text-xs text-white outline-none uppercase" />
+          <input id="customNameInput" type="text" placeholder="표시명 (선택)"
+            class="w-32 bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded-lg px-3 py-2 text-xs text-white outline-none" />
+          <select id="customGroupSelect" class="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200">
+            <option value="growth">대형 추세 성장주</option>
+            <option value="lev">초고변동·레버리지</option>
+            <option value="value">가치·경기민감 대형주</option>
+          </select>
+          <button type="button" onclick="addCustomTicker()"
+            class="px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg transition">
+            즉시 추가
+          </button>
+          <a id="githubSyncIssueLink" href="#" target="_blank" rel="noopener noreferrer"
+            class="px-3.5 py-2 text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white rounded-lg transition inline-flex items-center">
+            🐙 GitHub 반영 Issue 열기
+          </a>
+          <button type="button" onclick="clearCustomTickers()"
+            class="px-3 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded-lg transition">
+            초기화
+          </button>
+        </div>
+      </div>
+
       <div id="tickerTabs" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3"></div>
     </section>
 
