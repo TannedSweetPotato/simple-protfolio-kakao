@@ -45,10 +45,11 @@ def load_saved_custom_holdings() -> list[tuple[str, str, str, str, bool]]:
             rows = json.load(f)
         out = []
         for r in rows:
+            ticker_u = str(r["ticker"]).upper()
             out.append((
                 str(r["name"]),
-                str(r["ticker"]).upper(),
-                str(r.get("currency") or ("KRW" if str(r["ticker"]).upper().endswith((".KS", ".KQ")) else "USD")),
+                ticker_u,
+                str(r.get("currency") or ("KRW" if ticker_u.endswith((".KS", ".KQ")) else "USD")),
                 str(r.get("group") or "growth"),
                 bool(r.get("is_etf", False)),
             ))
@@ -101,6 +102,7 @@ def append_tickers_to_holdings(raw_specs: str) -> int:
         with open(CUSTOM_TICKER_FILE, "w", encoding="utf-8") as f:
             json.dump(saved, f, ensure_ascii=False, indent=2)
     return added
+
 
 NEWS_QUERIES = {
     "삼성전자": {
@@ -652,10 +654,10 @@ def fetch_treasury_10y_3y() -> list[dict]:
 
 
 def fetch_jpy_krw_3y() -> list[dict]:
-    """Yahoo Finance(JPYKRW=X)에서 100엔당 원화 환율 최근 3년 월별 추이 수집"""
+    """Yahoo Finance(JPYKRW=X)에서 100엔당 원화 환율 최근 3년 일별 추이 수집"""
     url = "https://query1.finance.yahoo.com/v8/finance/chart/JPYKRW=X"
-    params = {"range": "3y", "interval": "1mo"}
-    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, params=params, timeout=7)
+    params = {"range": "3y", "interval": "1d"}
+    r = HTTP.get(url, headers={"User-Agent": "Mozilla/5.0"}, params=params, timeout=10)
     r.raise_for_status()
     res = r.json()["chart"]["result"][0]
     timestamps = res["timestamp"]
@@ -666,15 +668,37 @@ def fetch_jpy_krw_3y() -> list[dict]:
     for ts, c in zip(timestamps, closes):
         if c is None:
             continue
-        d_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m")
+        d_str = datetime.fromtimestamp(ts, tz=ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
         if d_str not in seen:
             seen.add(d_str)
             out.append({"date": d_str, "value": round(float(c) * 100.0, 2)})
-    return out[-36:]
+    return out
+
+
+def fetch_usd_krw_3y() -> list[dict]:
+    """Yahoo Finance(KRW=X)에서 원/달러 환율 최근 3년 일별 추이 수집"""
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/KRW=X"
+    params = {"range": "3y", "interval": "1d"}
+    r = HTTP.get(url, headers={"User-Agent": "Mozilla/5.0"}, params=params, timeout=10)
+    r.raise_for_status()
+    res = r.json()["chart"]["result"][0]
+    timestamps = res["timestamp"]
+    closes = res["indicators"]["quote"][0]["close"]
+
+    out = []
+    seen = set()
+    for ts, c in zip(timestamps, closes):
+        if c is None:
+            continue
+        d_str = datetime.fromtimestamp(ts, tz=ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+        if d_str not in seen:
+            seen.add(d_str)
+            out.append({"date": d_str, "value": round(float(c), 2)})
+    return out
 
 
 def fetch_macro_indicators_3y() -> list[dict]:
-    """주가에 영향도가 큰 핵심 거시경제 지표 및 엔화 환율 최근 3년 Trend 수집"""
+    """주가에 영향도가 큰 핵심 거시경제 지표 및 달러/엔화 환율 최근 3년 Trend 수집"""
     specs = [
         {
             "id": "CPIAUCSL",
@@ -731,13 +755,22 @@ def fetch_macro_indicators_3y() -> list[dict]:
             "desc": "성장주·테크주 밸류에이션과 채권·주식 간 자산배분 흐름에 직결되는 장기 시장금리 (%)",
         },
         {
+            "id": "USDKRW",
+            "shortName": "달러 환율 (USD/KRW)",
+            "name": "미국 달러 환율 (USD/KRW · 1달러당 원화)",
+            "unit": "원",
+            "yoy": False,
+            "color": "#22d3ee",
+            "desc": "원화 약세/강세 흐름과 국내 투자자 실수령 환산 수익률에 직결되는 원/달러 환율 일별 추이 (원)",
+        },
+        {
             "id": "JPYKRW",
             "shortName": "엔화 환율 (100엔)",
             "name": "일본 엔화 환율 (JPY/KRW · 100엔당 원화)",
             "unit": "원",
             "yoy": False,
             "color": "#ec4899",
-            "desc": "일본 여행·소비 및 글로벌 캐리 트레이드(엔화 조달·청산) 유동성 흐름을 가늠하는 환율 지표 (100엔 기준)",
+            "desc": "일본 여행·소비 및 글로벌 캐리 트레이드 유동성 흐름을 가늠하는 엔/원 환율 일별 추이 (100엔 기준)",
         },
     ]
 
@@ -748,6 +781,8 @@ def fetch_macro_indicators_3y() -> list[dict]:
                 pts = fetch_treasury_10y_3y()
             elif sp["id"] == "JPYKRW":
                 pts = fetch_jpy_krw_3y()
+            elif sp["id"] == "USDKRW":
+                pts = fetch_usd_krw_3y()
             else:
                 pts = fetch_fred_series_3y(sp["id"], yoy=sp["yoy"])
 
@@ -1125,7 +1160,6 @@ def detect_urgent_alerts(web_items: list[dict], dashboard_url: str) -> list[str]
         sig = item.get("signalType", "wait")
         reasons = []
 
-        # 1) 급변동 또는 거래량 급증 (레버리지 ETF는 ±7%, 일반 종목/BTC는 ±4%)
         pct_limit = 7.0 if item.get("group") == "lev" else 4.0
         spike_key = f"spike:{today_kst}:{name}:{'up' if pct >= 0 else 'down'}"
         if abs(pct) >= pct_limit and spike_key not in state["sent_keys"]:
@@ -1137,7 +1171,6 @@ def detect_urgent_alerts(web_items: list[dict], dashboard_url: str) -> list[str]
                 reasons.append(f"거래량 급증 {vol:.1f}x ({pct:+.1f}%)")
                 state["sent_keys"][vol_key] = now_iso
 
-        # 2) 매수/매도 핵심 신호 전환
         prev_sig = state["signals"].get(name)
         if prev_sig and prev_sig != sig and sig in ("buy", "sell"):
             sig_key = f"sig:{today_kst}:{name}:{sig}"
@@ -1146,7 +1179,6 @@ def detect_urgent_alerts(web_items: list[dict], dashboard_url: str) -> list[str]
                 state["sent_keys"][sig_key] = now_iso
         state["signals"][name] = sig
 
-        # 3) 1티어 매체 기준 고중요도 속보(80점 이상)
         for news in item.get("news", []):
             title_clean = news.get("title", "")
             news_key = f"news:{name}:{title_clean[:25]}"
@@ -1421,20 +1453,20 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
     <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 md:p-5 mb-6">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
         <div>
-          <h3 class="font-bold text-base text-white">🌐 주식 시장 핵심 거시경제 지표 최근 3년 Trend (연준/공식 데이터)</h3>
-          <p class="text-xs text-slate-400 mt-0.5">CPI · PPI · FOMC 기준금리 · 고용지수 · 실업률 · 10년물 국채금리 · 엔화 환율 카드를 선택해 3년 추이를 확인하세요</p>
+          <h3 class="font-bold text-base text-white">🌐 주식 시장 핵심 거시경제 지표 최근 3년 Trend (일별 환율 · 연준/공식 데이터)</h3>
+          <p class="text-xs text-slate-400 mt-0.5">CPI · PPI · FOMC 기준금리 · 고용지수 · 실업률 · 10년물 국채 · 달러/엔화 환율 카드를 선택하세요</p>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <button id="toggleMacroZoomBtn" onclick="toggleMacroZoomMode()" class="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700 transition">
             🔒 지표 차트 잠금됨 (스크롤 켜기)
           </button>
-          <button onclick="macroZoomPreset(12)" class="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">1년</button>
-          <button onclick="macroZoomPreset(24)" class="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">2년</button>
+          <button onclick="macroZoomPreset(60)" class="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">60일</button>
+          <button onclick="macroZoomPreset(180)" class="px-2.5 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md text-slate-200">180일</button>
           <button onclick="resetMacroZoom()" class="px-2.5 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-500 rounded-md text-white font-semibold">전체(3년)</button>
         </div>
       </div>
 
-      <div id="macroTabs" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 mb-4"></div>
+      <div id="macroTabs" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 mb-4"></div>
 
       <div id="macroInteractiveZone" class="chart-scroll-safe rounded-xl border-2 border-dashed border-slate-700/90 bg-slate-950/80 p-3.5 md:p-4 mx-1 sm:mx-2 transition-colors">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-2 pb-2 border-b border-slate-800/80">
@@ -1444,7 +1476,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
           </div>
           <div class="text-right">
             <span id="macroZoneBadge" class="inline-block text-[11px] font-semibold text-slate-300 bg-slate-900 border border-slate-700 px-2.5 py-1 rounded">
-              🔒 지표 차트 잠금됨 (터치 시 월별 수치 팝업)
+              🔒 지표 차트 잠금됨 (터치 시 일별 수치 팝업)
             </span>
           </div>
         </div>
@@ -2124,19 +2156,19 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
         zone.classList.add("chart-scroll-safe", "border-dashed", "border-slate-700/90");
         btn.innerHTML = "🔒 지표 차트 잠금됨 (스크롤 켜기)";
         btn.className = "px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700 transition";
-        badge.innerHTML = "🔒 지표 차트 잠금됨 (터치 시 월별 수치 팝업)";
+        badge.innerHTML = "🔒 지표 차트 잠금됨 (터치 시 일별 수치 팝업)";
         badge.className = "inline-block text-[11px] font-semibold text-slate-300 bg-slate-900 border border-slate-700 px-2.5 py-1 rounded";
       }}
 
       selectMacroIndicator(currentMacroIdx, savedMacroRange);
     }}
 
-    function macroZoomPreset(months) {{
+    function macroZoomPreset(days) {{
       const macros = RAW_DATA.macro || [];
       const m = macros[currentMacroIdx];
       if (!m || !macroChart) return;
       const total = m.points.length;
-      macroChart.options.scales.x.min = Math.max(0, total - months);
+      macroChart.options.scales.x.min = Math.max(0, total - days);
       macroChart.options.scales.x.max = total - 1;
       macroChart.update("none");
     }}
@@ -2154,7 +2186,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       const tabsEl = document.getElementById("macroTabs");
       const macros = RAW_DATA.macro || [];
       if (!macros.length) {{
-        tabsEl.innerHTML = `<div class="col-span-7 text-center text-xs text-slate-400 py-4">거시경제 지표 데이터가 없습니다.</div>`;
+        tabsEl.innerHTML = `<div class="col-span-8 text-center text-xs text-slate-400 py-4">거시경제 지표 데이터가 없습니다.</div>`;
         return;
       }}
 
@@ -2194,7 +2226,8 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       if (macroChart) macroChart.destroy();
 
       const totalLen = m.points.length;
-      const minX = preserveRange ? Math.max(0, Math.floor(preserveRange.min)) : 0;
+      const defaultSpan = totalLen > 400 ? Math.min(180, totalLen - 1) : totalLen - 1;
+      const minX = preserveRange ? Math.max(0, Math.floor(preserveRange.min)) : Math.max(0, totalLen - 1 - defaultSpan);
       const maxX = preserveRange ? Math.min(totalLen - 1, Math.ceil(preserveRange.max)) : totalLen - 1;
 
       const interactionConfig = isMacroZoomEnabled
@@ -2213,7 +2246,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
             backgroundColor: m.color + "28",
             fill: true,
             borderWidth: 2.5,
-            pointRadius: 3,
+            pointRadius: totalLen > 120 ? 1.5 : 3,
             pointHoverRadius: 5,
             tension: 0.2
           }}]
@@ -2235,7 +2268,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
               }}
             }},
             zoom: {{
-              limits: {{ x: {{ min: 0, max: totalLen - 1, minRange: 3 }} }},
+              limits: {{ x: {{ min: 0, max: totalLen - 1, minRange: Math.min(10, Math.max(1, totalLen - 1)) }} }},
               pan: {{ enabled: isMacroZoomEnabled, mode: "x", threshold: 5 }},
               zoom: {{
                 wheel: {{ enabled: isMacroZoomEnabled }},
@@ -2248,7 +2281,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
             x: {{
               min: minX,
               max: maxX,
-              ticks: {{ color: "#94a3b8", maxTicksLimit: 9, font: {{ size: 11 }} }},
+              ticks: {{ color: "#94a3b8", maxTicksLimit: 8, maxRotation: 0, autoSkip: true, font: {{ size: 11 }} }},
               grid: {{ color: "#1e293b" }}
             }},
             y: {{
@@ -2559,7 +2592,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
       }});
     }}
 
-renderTabsAndSummaryTable();
+    renderTabsAndSummaryTable();
     renderCommonMarketEvents();
     renderMacroTabs();
     if ((RAW_DATA.macro || []).length > 0) selectMacroIndicator(0, null);
@@ -2857,7 +2890,7 @@ if __name__ == "__main__":
         default="",
         help="추가할 티커 목록 (예: COIN:코인베이스:growth:false,000270.KS:기아:value:false)",
     )
-    
+
     parser.add_argument(
         "--market",
         choices=["all", "kr", "us", "btc"],
@@ -2869,7 +2902,7 @@ if __name__ == "__main__":
     if args.add_tickers:
         added_cnt = append_tickers_to_holdings(args.add_tickers)
         print(f"[info] 커스텀 티커 {added_cnt}개 저장 완료")
-    
+
     briefing_msgs, web_items = build_messages_and_web(market=args.market)
     dashboard_url = get_dashboard_url()
     urgent_msgs = detect_urgent_alerts(web_items, dashboard_url)
