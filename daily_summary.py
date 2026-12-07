@@ -1,4 +1,4 @@
-"""보유 주식 + 비트코인 3년 백테스트, 캔들스틱 차트, 영문뉴스 한글번역+3줄요약, 종목별/공통 일정, 3년 거시지표 인터랙티브 웹앱 생성."""
+"""보유 주식 + 비트코인 3년 백테스트, 캔들스틱 차트, 영문뉴스 한글번역+3줄요약, 종목별/공통 일정, 3년 거시지표, 긴급변동 카톡알림 생성."""
 import argparse
 import html as html_lib
 import io
@@ -106,6 +106,7 @@ IMPORTANCE_RULES = [
 ]
 
 KAKAO_TEXT_LIMIT = 195
+ALERT_STATE_PATH = "docs/alert_state.json"
 
 
 def get_http_session() -> requests.Session:
@@ -1016,6 +1017,104 @@ def process_asset(
     except Exception as e:
         print(f"[warn] {name}({ticker}) 조회 실패: {e}", file=sys.stderr)
         return f"■ {name}: 조회 일시 오류", None
+
+
+def load_alert_state() -> dict:
+    if os.path.exists(ALERT_STATE_PATH):
+        try:
+            with open(ALERT_STATE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return {
+                    "signals": data.get("signals", {}),
+                    "sent_keys": data.get("sent_keys", {}),
+                }
+        except Exception:
+            pass
+    return {"signals": {}, "sent_keys": {}}
+
+
+def save_alert_state(state: dict) -> None:
+    os.makedirs("docs", exist_ok=True)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    state["sent_keys"] = {
+        k: v for k, v in state.get("sent_keys", {}).items() if v >= cutoff
+    }
+    with open(ALERT_STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def detect_urgent_alerts(web_items: list[dict], dashboard_url: str) -> list[str]:
+    """급등락/거래량 폭발, 매수·매도 신호 전환, 1티어 초대형 속보를 감지해 중복 없이 알림 메시지 생성"""
+    state = load_alert_state()
+    today_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    urgent_blocks = []
+
+    for item in web_items:
+        name = item["name"]
+        pct = float(item.get("pct", 0.0))
+        vol = float(item["volRatio"][-1]) if item.get("volRatio") else 1.0
+        sig = item.get("signalType", "wait")
+        reasons = []
+
+        # 1) 급변동 또는 거래량 급증 (레버리지 ETF는 ±7%, 일반 종목/BTC는 ±4%)
+        pct_limit = 7.0 if item.get("group") == "lev" else 4.0
+        spike_key = f"spike:{today_kst}:{name}:{'up' if pct >= 0 else 'down'}"
+        if abs(pct) >= pct_limit and spike_key not in state["sent_keys"]:
+            reasons.append(f"급변동 {pct:+.1f}% (거래량 {vol:.1f}x)")
+            state["sent_keys"][spike_key] = now_iso
+        elif vol >= 2.5 and abs(pct) >= 2.0:
+            vol_key = f"vol:{today_kst}:{name}"
+            if vol_key not in state["sent_keys"]:
+                reasons.append(f"거래량 급증 {vol:.1f}x ({pct:+.1f}%)")
+                state["sent_keys"][vol_key] = now_iso
+
+        # 2) 매수/매도 핵심 신호 전환
+        prev_sig = state["signals"].get(name)
+        if prev_sig and prev_sig != sig and sig in ("buy", "sell"):
+            sig_key = f"sig:{today_kst}:{name}:{sig}"
+            if sig_key not in state["sent_keys"]:
+                reasons.append(f"신호 전환: {item['action']}")
+                state["sent_keys"][sig_key] = now_iso
+        state["signals"][name] = sig
+
+        # 3) 1티어 매체 기준 고중요도 속보(80점 이상)
+        for news in item.get("news", []):
+            title_clean = news.get("title", "")
+            news_key = f"news:{name}:{title_clean[:25]}"
+            if (
+                news.get("importance", 0) >= 80
+                and "1티어" in news.get("trustBadge", "")
+                and news_key not in state["sent_keys"]
+            ):
+                reasons.append(f"속보[{news.get('category', '이슈')}]: {title_clean[:36]}...")
+                state["sent_keys"][news_key] = now_iso
+                break
+
+        if reasons:
+            header = f"🚨 [{name}] {fmt_price(item['last'], item['currency'])} ({pct:+.1f}%)"
+            body = "\n".join(f"• {r}" for r in reasons)
+            urgent_blocks.append(f"{header}\n{body}")
+
+    save_alert_state(state)
+
+    if not urgent_blocks:
+        return []
+
+    messages, cur = [], ""
+    for blk in urgent_blocks:
+        if not cur:
+            cur = blk
+        elif len(cur) + 2 + len(blk) <= KAKAO_TEXT_LIMIT:
+            cur = f"{cur}\n\n{blk}"
+        else:
+            messages.append(cur)
+            cur = blk
+    if cur:
+        messages.append(cur)
+
+    messages.append(f"🚨 긴급 변동성 상세 차트·뉴스 확인\n{dashboard_url}")
+    return messages
 
 
 def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
@@ -2375,7 +2474,7 @@ def build_web_dashboard(web_items: list[dict], macro_items: list[dict]) -> None:
     print(f"[info] docs/index.html 생성 완료 ({len(web_items)}개 종목, 거시지표 {len(macro_items)}종 반영)")
 
 
-def build_messages_and_web(market: str = "all") -> list[str]:
+def build_messages_and_web(market: str = "all") -> tuple[list[str], list[dict]]:
     web_items = []
     kr_msgs, us_msgs, btc_msgs = [], [], []
 
@@ -2426,11 +2525,11 @@ def build_messages_and_web(market: str = "all") -> list[str]:
 
     dashboard_url = get_dashboard_url()
     messages.append(f"📊 3년 캔들차트·한글뉴스·거시지표 웹앱 보기\n{dashboard_url}")
-    return messages
+    return messages, web_items
 
 
-def should_send_kakao_now() -> bool:
-    """수동 실행이거나 한국시간(KST) 오전 08:30 / 오후 22:00 스케줄 실행일 때만 알림 발송"""
+def is_scheduled_briefing_window() -> bool:
+    """수동 실행이거나 한국시간(KST) 오전 08:30 / 오후 22:00 정기 브리핑 시각일 때 True"""
     explicit = (os.environ.get("INPUT_SEND_KAKAO") or "").strip().lower()
     if explicit == "false":
         return False
@@ -2439,7 +2538,6 @@ def should_send_kakao_now() -> bool:
 
     kst_now = datetime.now(timezone(timedelta(hours=9)))
     hhmm = (kst_now.hour, kst_now.minute)
-    # 3시간 주기 cron(0 */3 * * *) 실행 시에는 웹앱만 갱신하고, 지정 시각(08:30 / 22:00 KST) 근처에서만 발송
     return hhmm in [(8, 30), (22, 0)] or (kst_now.minute <= 10 and kst_now.hour in (8, 9, 22))
 
 
@@ -2494,17 +2592,24 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    messages = build_messages_and_web(market=args.market)
+    briefing_msgs, web_items = build_messages_and_web(market=args.market)
     dashboard_url = get_dashboard_url()
+    urgent_msgs = detect_urgent_alerts(web_items, dashboard_url)
 
-    if not should_send_kakao_now():
-        print("[info] 3시간 주기 웹앱 갱신 완료 (카카오톡 알림은 08:30 / 22:00 KST 발송)")
+    msgs_to_send = []
+    if is_scheduled_briefing_window():
+        msgs_to_send.extend(briefing_msgs)
+    elif urgent_msgs:
+        msgs_to_send.extend(urgent_msgs)
+
+    if not msgs_to_send:
+        print("[info] 웹앱 갱신 완료 (정기 브리핑 시간 아니고 긴급 변동성 이벤트 없음)")
         sys.exit(0)
 
     try:
         token = refresh_access_token()
-        for msg in messages:
+        for msg in msgs_to_send:
             send_kakao(token, msg, dashboard_url)
-        print(f"[{args.market.upper()}] 카카오톡 전송 완료 (총 {len(messages)}건)")
+        print(f"[{args.market.upper()}] 카카오톡 전송 완료 (총 {len(msgs_to_send)}건, 긴급알림 {len(urgent_msgs)}건)")
     except Exception as e:
         print(f"[warn] 카카오톡 전송 중 네트워크 오류 발생 (웹앱은 정상 생성됨): {e}", file=sys.stderr)
