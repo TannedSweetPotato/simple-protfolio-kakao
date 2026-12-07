@@ -2,17 +2,17 @@ name: Daily Stock & Macro Dashboard
 
 on:
   schedule:
-    # 3시간마다 실행 (웹앱 갱신용)
+    # 3시간마다 실행 (웹앱 갱신 + 긴급 변동성 알림 체크)
     - cron: "0 */3 * * *"
-    # 한국시간 오전 08:30 (UTC 23:30) / 오후 22:00 (UTC 13:00) 카카오톡 알림용
+    # 한국시간 오전 08:30 (UTC 23:30) / 오후 22:00 (UTC 13:00) 정기 브리핑용
     - cron: "30 23 * * *"
     - cron: "0 13 * * *"
   workflow_dispatch:
     inputs:
       send_kakao:
-        description: "카카오톡 알림 발송 여부 (true/false)"
+        description: "카카오톡 알림 강제 발송 여부 (true/false/auto)"
         required: false
-        default: "true"
+        default: "auto"
 
 jobs:
   run:
@@ -35,9 +35,9 @@ jobs:
           KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
           KAKAO_CLIENT_SECRET: ${{ secrets.KAKAO_CLIENT_SECRET }}
         run: python daily_summary.py --market all
-      - name: Commit and push docs/index.html
+      - name: Commit and push docs/index.html and alert_state.json
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add docs/index.html
-          git diff --staged --quiet || (git commit -m "Update dashboard" && git push)
+          git add docs/index.html docs/alert_state.json
+          git diff --staged --quiet || (git commit -m "Update dashboard & alert state" && git push)
