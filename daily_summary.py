@@ -34,6 +34,68 @@ HOLDINGS = [
     ("ANT", "ANT", "USD", "growth", False),
 ]
 
+CUSTOM_TICKER_FILE = "custom_tickers.json"
+
+
+def load_saved_custom_holdings() -> list[tuple[str, str, str, str, bool]]:
+    if not os.path.exists(CUSTOM_TICKER_FILE):
+        return []
+    try:
+        with open(CUSTOM_TICKER_FILE, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+        out = []
+        for r in rows:
+            out.append((
+                str(r["name"]),
+                str(r["ticker"]).upper(),
+                str(r.get("currency") or ("KRW" if str(r["ticker"]).upper().endswith((".KS", ".KQ")) else "USD")),
+                str(r.get("group") or "growth"),
+                bool(r.get("is_etf", False)),
+            ))
+        return out
+    except Exception:
+        return []
+
+
+def append_tickers_to_holdings(raw_specs: str) -> int:
+    """형식: 'COIN:코인베이스:growth:false, 000270.KS:기아:value:false'"""
+    if not raw_specs or not raw_specs.strip():
+        return 0
+
+    existing_tickers = {t for _, t, _, _, _ in HOLDINGS}
+    saved = json.loads(open(CUSTOM_TICKER_FILE, "r", encoding="utf-8").read()) if os.path.exists(CUSTOM_TICKER_FILE) else []
+    saved_tickers = {str(x.get("ticker", "")).upper() for x in saved}
+
+    added = 0
+    for part in raw_specs.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        cols = [c.strip() for c in token.split(":")]
+        ticker = cols[0].upper()
+        if not ticker or ticker in existing_tickers or ticker in saved_tickers:
+            continue
+        name = cols[1] if len(cols) >= 2 and cols[1] else ticker
+        group = cols[2] if len(cols) >= 3 and cols[2] in ("lev", "growth", "value") else "growth"
+        is_etf = (cols[3].lower() == "true") if len(cols) >= 4 else False
+        currency = "KRW" if ticker.endswith((".KS", ".KQ")) else "USD"
+
+        saved.append({
+            "name": name,
+            "ticker": ticker,
+            "currency": currency,
+            "group": group,
+            "is_etf": is_etf,
+        })
+        saved_tickers.add(ticker)
+        added += 1
+
+    if added > 0:
+        os.makedirs("docs", exist_ok=True)
+        with open(CUSTOM_TICKER_FILE, "w", encoding="utf-8") as f:
+            json.dump(saved, f, ensure_ascii=False, indent=2)
+    return added
+
 NEWS_QUERIES = {
     "삼성전자": {
         "ko": '("삼성전자" OR "삼전") (실적 OR 주주총회 OR 배당 OR 반도체 OR 관세 OR 노조 OR 소송 OR 투자)',
@@ -2478,7 +2540,11 @@ def build_messages_and_web(market: str = "all") -> tuple[list[str], list[dict]]:
     web_items = []
     kr_msgs, us_msgs, btc_msgs = [], [], []
 
-    for name, ticker, currency, group, is_etf in HOLDINGS:
+    all_holdings = list(HOLDINGS) + [
+        h for h in load_saved_custom_holdings()
+        if h[1] not in {t for _, t, _, _, _ in HOLDINGS}
+    ]
+    for name, ticker, currency, group, is_etf in all_holdings:
         msg, w_item = process_asset(name, ticker, currency, group, is_btc=False, is_etf=is_etf)
         if w_item:
             web_items.append(w_item)
@@ -2584,6 +2650,14 @@ def send_kakao(access_token: str, text: str, url: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="3년 주식/BTC 캔들차트·보조지표·뉴스·거시지표 카카오톡 알림 및 웹앱 생성")
+
+    parser.add_argument(
+        "--add-tickers",
+        type=str,
+        default="",
+        help="추가할 티커 목록 (예: COIN:코인베이스:growth:false,000270.KS:기아:value:false)",
+    )
+    
     parser.add_argument(
         "--market",
         choices=["all", "kr", "us", "btc"],
@@ -2592,6 +2666,10 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    if args.add_tickers:
+        added_cnt = append_tickers_to_holdings(args.add_tickers)
+        print(f"[info] 커스텀 티커 {added_cnt}개 저장 완료")
+    
     briefing_msgs, web_items = build_messages_and_web(market=args.market)
     dashboard_url = get_dashboard_url()
     urgent_msgs = detect_urgent_alerts(web_items, dashboard_url)
