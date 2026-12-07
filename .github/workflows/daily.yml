@@ -13,12 +13,22 @@ on:
         description: "카카오톡 알림 강제 발송 여부 (true/false/auto)"
         required: false
         default: "auto"
+      extra_tickers:
+        description: "영구 추가할 티커 (예: COIN:코인베이스:growth:false,000270.KS:기아:value:false)"
+        required: false
+        default: ""
+  issues:
+    types: [opened]
 
 jobs:
   run:
+    if: >-
+      github.event_name != 'issues' ||
+      startsWith(github.event.issue.title, '[ADD-TICKER]')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,6 +36,12 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: pip install pandas requests urllib3 yfinance
+      - name: Extract tickers from issue if triggered by issues
+        id: issue_parse
+        if: github.event_name == 'issues'
+        run: |
+          TICKERS=$(echo "${{ github.event.issue.body }}" | tr -d '\r' | head -n 1)
+          echo "tickers=$TICKERS" >> "$GITHUB_OUTPUT"
       - name: Run daily_summary.py
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -34,10 +50,19 @@ jobs:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
           KAKAO_CLIENT_SECRET: ${{ secrets.KAKAO_CLIENT_SECRET }}
-        run: python daily_summary.py --market all
-      - name: Commit and push docs/index.html and alert_state.json
+        run: |
+          ADD_SPEC="${{ inputs.extra_tickers }}"
+          if [ -z "$ADD_SPEC" ] && [ -n "${{ steps.issue_parse.outputs.tickers }}" ]; then
+            ADD_SPEC="${{ steps.issue_parse.outputs.tickers }}"
+          fi
+          if [ -n "$ADD_SPEC" ]; then
+            python daily_summary.py --market all --add-tickers "$ADD_SPEC"
+          else
+            python daily_summary.py --market all
+          fi
+      - name: Commit and push dashboard, state, and custom_tickers.json
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add docs/index.html docs/alert_state.json
-          git diff --staged --quiet || (git commit -m "Update dashboard & alert state" && git push)
+          git add docs/index.html docs/alert_state.json custom_tickers.json
+          git diff --staged --quiet || (git commit -m "Update dashboard & custom tickers" && git push)
