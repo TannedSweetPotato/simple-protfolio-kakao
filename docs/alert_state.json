@@ -2,7 +2,7 @@
   "signals": {
     "삼성전자": "sell",
     "SK하이닉스": "sell",
-    "AXP": "sell",
+    "AXP": "wait",
     "GOOG": "sell",
     "NVDA": "sell",
     "PLTR": "hold",
