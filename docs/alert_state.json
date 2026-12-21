@@ -1,6 +1,6 @@
 {
   "signals": {
-    "삼성전자": "sell",
+    "삼성전자": "wait",
     "SK하이닉스": "sell",
     "AXP": "sell",
     "GOOG": "sell",
@@ -14,7 +14,6 @@
     "BTC": "sell"
   },
   "sent_keys": {
-    "spike:2026-12-14:SK하이닉스:up": "2026-12-14T01:09:55.283352+00:00",
     "news:NVDA:Nvidia should do the chip": "2026-12-14T10:49:57.003220+00:00",
     "news:SOXL:Nvidia should do the chip": "2026-12-14T10:49:57.003220+00:00",
     "news:NVDA:Nvidia는 칩 부문에 호의를 베풀고 지침을": "2026-12-14T13:39:29.891604+00:00",
